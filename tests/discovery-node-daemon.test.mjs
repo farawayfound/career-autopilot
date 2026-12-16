@@ -466,6 +466,9 @@ if (sandboxReady) {
     const url = await run.url();
     if (url) {
       ok(await until(() => readState()?.hub_block?.reason === 'stopped_by_administrator', 20000), 'a 403 stopped_by_administrator is remembered as a block');
+      // The start-up calls go out together: one that left before the block was recorded
+      // can still arrive after it on a slow runner. Let those land, then count.
+      await sleep(1500);
       const count = hub.requests.length;
       await sleep(3500);
       ok(hub.requests.length === count, 'and the node then makes no further hub calls of any kind');
