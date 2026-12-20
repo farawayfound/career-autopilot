@@ -2158,13 +2158,38 @@ export async function hubFetch(hub, path, opts = {}) {
 // A 403 carrying one of these says the ACCOUNT, not the request, is the
 // problem: an administrator stopped it, discovery is switched off for it, its
 // pipeline is disabled, its CareerAutopilot access lapsed, the token is the wrong
-// kind, or it is an admin token (which belongs in the self-hosted node mode).
+// kind, it is an admin token (which belongs in the self-hosted node mode), or
+// its owner has not signed in for a while (`discovery_paused_inactive`: the
+// pause lifts by itself when they do).
 // Retrying cannot help and only adds noise to a hub that already said no.
 export const HUB_BLOCK_CODES = Object.freeze([
   'stopped_by_administrator', 'discovery_node_disabled', 'pipeline_disabled',
   'careerops_access_required', 'token_scope', 'use_node_mode',
+  'discovery_paused_inactive',
 ]);
 export const HUB_BLOCK_MS = 60 * 60_000;
+/** The refusal that lifts itself when the account's owner signs in. */
+export const HUB_PAUSED_INACTIVE = 'discovery_paused_inactive';
+const PAUSE_BLOCK_MIN_MS = 5 * 60_000;
+const PAUSE_BLOCK_DEFAULT_MS = 15 * 60_000;
+
+/**
+ * How long a blocking refusal stops every hub call. An hour for the codes that
+ * need somebody to change something; for the inactivity pause the hub's own
+ * Retry-After (default 15 minutes) clamped to 5-60 minutes, because the pause
+ * ends the moment the owner signs in and an hour would make a returning owner
+ * wait up to an hour for a node that is ready to work again.
+ *
+ * @param {string} reason a member of HUB_BLOCK_CODES
+ * @param {{retryAfter?: number|null}} [response]
+ * @returns {number} milliseconds
+ */
+export function hubBlockMs(reason, response) {
+  if (reason !== HUB_PAUSED_INACTIVE) return HUB_BLOCK_MS;
+  const ra = response?.retryAfter;
+  const ms = Number.isFinite(ra) ? ra * 1000 : PAUSE_BLOCK_DEFAULT_MS;
+  return Math.min(HUB_BLOCK_MS, Math.max(PAUSE_BLOCK_MIN_MS, ms));
+}
 const RATE_LIMIT_MIN_MS = 30_000;
 const RATE_LIMIT_MAX_MS = 24 * 60 * 60_000;
 

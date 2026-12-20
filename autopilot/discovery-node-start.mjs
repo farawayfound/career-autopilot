@@ -64,7 +64,11 @@ export const START_USAGE = `Usage: discovery-node [options]
 
 The token can also come from the CAREER_OPS_NODE_TOKEN environment variable, or be
 typed at a hidden prompt. It is never accepted as a command-line argument: other
-programs on this computer can read a process's arguments.`;
+programs on this computer can read a process's arguments.
+
+If the site pauses discovery because you have not signed in to your account for a while,
+this program stops scanning and reconnects by itself (within about 15 minutes) after you
+sign in on the website. You do not need a new token.`;
 
 /**
  * @param {string[]} argv
@@ -168,6 +172,9 @@ export function classifyProbe(status, json) {
   if (status === 401) return { kind: 'bad_token' };
   if (status === 403) {
     if (code === 'token_scope') return { kind: 'wrong_scope' };
+    // The token is fine; the account's discovery is paused for inactivity. Not a
+    // reason to make a new token, and setup can finish.
+    if (code === 'discovery_paused_inactive') return { kind: 'paused_inactive' };
     if (['stopped_by_administrator', 'discovery_node_disabled', 'careerops_access_required'].includes(code)) return { kind: 'blocked', code };
     return { kind: 'forbidden', code };
   }
@@ -186,6 +193,10 @@ export function describeProbe(probe, siteUrl) {
     case 'profile_incomplete': return { ok: true, lines: [
       '  The token works, but your CareerAutopilot profile is not finished, so there is nothing to search for yet.',
       `  Add your resume or a short bio on the Profile tab at ${siteUrl}. The node starts working as soon as you do.`,
+    ] };
+    case 'paused_inactive': return { ok: true, lines: [
+      '  The token works, but discovery for your account is paused because you have not signed in for a while.',
+      '  Sign in on the website and it resumes within a few minutes; this program reconnects by itself.',
     ] };
     case 'bad_token': return { ok: false, lines: ['  The site did not accept that token (it may be mistyped, expired or revoked).', ...create] };
     case 'wrong_scope': return { ok: false, lines: ['  That is not a discovery token. The ones for the browser extension do not work here.', ...create] };

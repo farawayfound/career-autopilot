@@ -157,7 +157,9 @@ address it chose; `--port N` picks a port yourself.
     [How many finds per day](#how-many-finds-per-day)).
 - **Pause / Resume.** While paused, no new job, check or send starts. A job that
   is already running finishes first. The pause is **not remembered**: restart
-  the node and it runs again.
+  the node and it runs again. This is your own pause. The website can also pause
+  discovery for an account that has not signed in for a long while (see
+  [If you have not signed in for a while](#if-you-have-not-signed-in-for-a-while)).
 - **Stop node.** Asks to confirm, then shuts the node down completely. Nothing
   runs after that until you start it again from the launcher. You can also press
   Ctrl+C in the window, or just close the window.
@@ -348,9 +350,24 @@ these it is:
 - `use_node_mode`: the account is an administrator's, which runs its node in the
   self-hosted mode instead of this package.
 
-Apart from `token_scope`, a new token does not help. The node waits at least an
-hour before it tries again, and that wait survives a restart. If it is a
+Apart from `token_scope`, a new token does not help. For all of these but
+`discovery_paused_inactive` (below), the node waits at least an hour before it
+tries again, and that wait survives a restart. If it is a
 surprise, contact whoever runs your CareerAutopilot account.
+
+<a id="if-you-have-not-signed-in-for-a-while"></a>
+**"discovery is paused because you have not signed in" (`discovery_paused_inactive`).**
+After a long period without signing in to the website (about two months
+by default), your account's
+CareerAutopilot scans are paused, and so is discovery: the site refuses the
+node's requests so it does not keep filling your account's queue or spending its
+daily allowance. The node stops scanning (its window and dashboard stay open),
+waits, asks the site again every 15 minutes or so and starts nothing until the
+site answers, all by itself. Sign in on the website and discovery resumes;
+the node reconnects within about 15 minutes. You do not need a new token, and
+nothing already sent is lost. If your site settings do not resume on sign-in,
+press Resume on the CareerAutopilot Pipeline tab instead. A pause you chose
+yourself on your account's Pipeline tab does not stop the node.
 
 **The daily limit.** If the site answers with a daily-limit message
 (`daily_cap`), nothing is wrong: the node

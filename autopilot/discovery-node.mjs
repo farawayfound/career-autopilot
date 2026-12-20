@@ -60,7 +60,7 @@ import {
   buildHeartbeatStatus, pruneState, hubFetch, archetypeRoleNames,
   hubMode, NODE_NAME_RE, slotSpec, detectUserLayer, userLayerRefusalMessage, checkHubUrl, resolveCvSkills, sanitizeCriteriaPortals,
   applyHubControl, enqueueRunNow, takeRunNow, normalizeNodeState, foldLimits,
-  hubBlockReason, hubErrorCode, rateLimitUntil, HUB_BLOCK_MS, shipBatchSize, SHIP_BATCH_FLOOR, atsCheckpointResumable,
+  hubBlockReason, hubBlockMs, hubErrorCode, rateLimitUntil, HUB_BLOCK_MS, HUB_PAUSED_INACTIVE, shipBatchSize, SHIP_BATCH_FLOOR, atsCheckpointResumable,
   acquireInstanceLock, instanceRefusalMessage,
 } from './lib/discovery-node.mjs';
 
@@ -266,7 +266,9 @@ const isLocallyPaused = () => sessionPaused || isPaused([{ name: 'local', contro
 // one place:
 //   - A 403 that says the account is stopped, discovery is off for it, access
 //     lapsed or the token is the wrong kind blocks ALL hub calls for an hour
-//     (persisted: a restart must not turn it back into a request a minute).
+//     (persisted: a restart must not turn it back into a request a minute). The
+//     one that lifts itself when the owner signs in (`discovery_paused_inactive`)
+//     blocks for the hub's Retry-After instead, 5-60 minutes (hubBlockMs).
 //   - A 429 blocks that ROUTE until its Retry-After (or the next local midnight).
 //     It is a statement about the hub's allowance, never about the finds.
 // A blocked call returns `{blocked: true}` without touching the network, and the
@@ -285,9 +287,16 @@ async function callHub(hub, route, opts = {}) {
   const res = await hubFetch(hub, (companionMode ? COMPANION_ROUTES : NODE_ROUTES)[route], opts);
   const reason = hubBlockReason(res);
   if (reason) {
-    const fresh = state.hub_block?.reason !== reason || !hubBlockedUntil();
-    state.hub_block = { reason, until: new Date(now + HUB_BLOCK_MS).toISOString() };
-    if (fresh) logWarn(`hub refused this node (${reason}) — not calling it again for an hour. ${HUB_BLOCK_HELP[reason] || ''}`.trim());
+    // The inactivity pause re-blocks every few minutes for as long as the owner stays
+    // away: say it once, until a criteria call succeeds and clears the block. The
+    // others are an hour long, so a repeat after the hour is news.
+    const fresh = reason === HUB_PAUSED_INACTIVE
+      ? state.hub_block?.reason !== reason
+      : state.hub_block?.reason !== reason || !hubBlockedUntil();
+    const blockMs = hubBlockMs(reason, res);
+    state.hub_block = { reason, until: new Date(now + blockMs).toISOString() };
+    const howLong = blockMs >= HUB_BLOCK_MS ? 'an hour' : `${Math.round(blockMs / 60_000)} minutes`;
+    if (fresh) logWarn(`hub refused this node (${reason}) — not calling it again for ${howLong}. ${HUB_BLOCK_HELP[reason] || ''}`.trim());
     saveState();
   } else if (res.status === 429) {
     const until = rateLimitUntil(res, now);
@@ -304,6 +313,7 @@ const HUB_BLOCK_HELP = {
   careerops_access_required: 'This account does not have CareerAutopilot access.',
   token_scope: 'This token cannot be used for discovery: create a discovery token on the Targeting tab and run discovery-node --reconfigure.',
   use_node_mode: 'This is an administrator token: run the node in its self-hosted "node" mode, not the hosted one.',
+  discovery_paused_inactive: 'Discovery is paused because you have not signed in to your CareerAutopilot account for a while. Sign in on the website and this node reconnects by itself; until then it scans nothing.',
 };
 
 // ── Scan-history source lookup (best-effort, for the ingest `source` field) ─
@@ -620,6 +630,15 @@ async function refreshCriteria(cfg) {
     // Blocked: the hub already said stop (or rate-limited this route) and callHub
     // logged it once. Nothing happened, so there is nothing to record.
     if (res.blocked) return;
+    // A refusal that has JUST become a block: the call did fail, so the criteria row
+    // (and the last_error that reads it) says so instead of keeping the previous
+    // 'refreshed'. The retry counters stay untouched: the block, not a backoff, is
+    // what holds the next call.
+    const refusal = hubBlockReason(res);
+    if (refusal) {
+      recordJobResult('criteria', { ok: false, ms: Date.now() - started, error: `hub refused this node (${refusal})` });
+      return;
+    }
     if (!res.ok || !res.json?.ok) {
       // The hosted hub has no criteria for an account whose Profile tab is
       // unfinished. That is the user's next step, not a network fault.
@@ -629,6 +648,10 @@ async function refreshCriteria(cfg) {
       throw new Error(`HTTP ${res.status}`);
     }
     liveCriteria = res.json;
+    // A criteria call is the probe for a node held by the inactivity pause (the
+    // heartbeat stays allowed while paused, so it proves nothing): the hub answered,
+    // so the owner is back and the hold, kept after its block expired, ends.
+    if (state.hub_block && !hubBlockedUntil()) { delete state.hub_block; saveState(); }
     if (companionMode) {
       // The hosted hub is a server this machine does not control, and its criteria
       // say what to FETCH here. Only public https addresses survive, and only as
@@ -1405,17 +1428,28 @@ function startScheduler(cfg) {
     // A paused node starts no new work: no scanner job, no validate pass, no
     // ship. It still fetches criteria it has never had (a run-now needs them) and
     // it still heartbeats, which is how the hub learns it is paused.
-    const paused = isNodePaused();
+    // The hub paused discovery for an owner who stopped signing in
+    // (`discovery_paused_inactive`): the same standing-down as a local Pause, so
+    // the local queue does not grow without bound for finds the hub will not
+    // take. The hold outlives the block's own expiry: the block says when to ASK
+    // again, not that the owner is back. Only a criteria call the hub answers
+    // (refreshCriteria deletes the block then) ends it, so an expired block is
+    // never permission to start work.
+    const inactivityHeld = () => state.hub_block?.reason === HUB_PAUSED_INACTIVE;
     // criteria: on start, then every criteria_refresh_minutes, with its own
     // backoff on failure (never blocks the scanner-job slot below).
     const refreshMs = (cfg.hub?.criteria_refresh_minutes || 30) * 60_000;
     const dueForRefresh = !liveCriteria || criteriaFailing
       ? now - lastCriteriaAttempt >= criteriaBackoffMs
       : now - Date.parse(state.last_criteria_at || 0) >= refreshMs;
-    if (dueForRefresh && (!paused || !liveCriteria)) {
+    const probeInactivity = inactivityHeld() && !hubBlockedUntil() && now - lastCriteriaAttempt >= criteriaBackoffMs;
+    if (probeInactivity || (dueForRefresh && ((!isNodePaused() && !inactivityHeld()) || !liveCriteria))) {
       lastCriteriaAttempt = now;
       await refreshCriteria(cfg);
     }
+    // Decided AFTER the refresh: a probe may have just lifted the hold, or the
+    // refresh may have just been refused with a new one.
+    const paused = isNodePaused() || inactivityHeld();
 
     if (!running) {
       // An explicit request goes first, whatever the schedule: it ignores

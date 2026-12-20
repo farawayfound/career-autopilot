@@ -39,11 +39,19 @@ const DRIVER = `
 const { loadNodeConfig } = await import('./autopilot/lib/discovery-node.mjs');
 const { runDaemon, DaemonRefusal } = await import('./autopilot/discovery-node.mjs');
 let handle = null;
+// A test can move this process's clock forward (a stdin line "skew <minutes>") to let a stored block expire without waiting for it.
+const realNow = Date.now.bind(Date);
+let skewMs = 0;
+Date.now = () => realNow() + skewMs;
 const stop = () => (handle ? handle.stop() : Promise.resolve()).then(() => ${EXIT}(0));
 try {
   handle = await runDaemon(loadNodeConfig(), { dashboard: process.env.DRIVER_DASHBOARD !== '0', onStopRequested: stop });
   console.log('READY ' + (handle.dashboard ? handle.dashboard.url : 'none'));
-  process.stdin.on('data', (d) => { if (String(d).includes('stop')) stop(); });
+  process.stdin.on('data', (d) => {
+    const m = /skew (\\d+)/.exec(String(d));
+    if (m) skewMs += Number(m[1]) * 60000;
+    if (String(d).includes('stop')) stop();
+  });
   process.on('SIGTERM', stop);
 } catch (err) {
   if (err instanceof DaemonRefusal) { console.error('REFUSED ' + err.message); ${EXIT}(err.exitCode); }
@@ -481,6 +489,24 @@ if (sandboxReady) {
     await hub.close();
   }
 
+  console.log('\n  a criteria refusal that becomes a block is recorded as a failed criteria job');
+  {
+    resetSandbox();
+    const hub = await startHub({
+      '/api/companion/discovery/criteria': () => ({ status: 403, json: { error: 'use_node_mode' } }),
+      '/api/companion/discovery/heartbeat': () => ({ status: 200, json: { ok: true } }),
+    });
+    writeSandboxConfig({ mode: 'companion', hubUrl: hub.url, token: TOKEN });
+    const run = startDriver();
+    if (await run.url()) {
+      ok(await until(() => readState()?.hub_block?.reason === 'use_node_mode', 20000), 'a 403 use_node_mode on criteria is remembered as a block');
+      const rec = readState()?.jobs?.criteria;
+      ok(rec && rec.last_ok === false && /use_node_mode/.test(rec.last_error || ''), `and the criteria job records the failure with its reason (${JSON.stringify(rec)})`);
+    } else ok(false, 'the node starts');
+    await run.stop();
+    await hub.close();
+  }
+
   console.log('\n  companion mode: ingest 409 and 413, hostile sources');
   const okHubRoutes = (ingest, portals = PORTALS) => ({
     '/api/companion/discovery/criteria': () => ({ status: 200, json: criteriaJson({ skills: [], portals_yml: portals }) }),
@@ -546,6 +572,123 @@ if (sandboxReady) {
       ok(Date.parse(readState().hub_block.until) - Date.now() > 50 * 60e3, 'blocked for about an hour');
       const said = (run.stdout + run.stderr).split('\n').filter((l) => l.includes('pipeline_disabled'));
       ok(said.length === 1 && !/new token/.test(run.stdout + run.stderr), `and the log names the real reason once, with no token advice (${said.length} line(s))`);
+    } else ok(false, 'the node starts');
+    await run.stop();
+    await hub.close();
+  }
+  {
+    // The account's owner has not signed in (the inactivity pause): a SHORT block taken from the hub's own
+    // Retry-After, the finds kept, the heartbeat stopped with everything else, and the reason said once.
+    resetSandbox();
+    seedState({ to_ship: [find(1), find(2)] });
+    const hub = await startHub(okHubRoutes(() => ({ status: 403, headers: { 'retry-after': '900' }, json: { error: 'discovery_paused_inactive', message: 'paused' } })));
+    writeSandboxConfig({ mode: 'companion', hubUrl: hub.url, token: TOKEN });
+    const run = startDriver();
+    const url = await run.url();
+    if (url) {
+      ok(await until(() => readState()?.hub_block?.reason === 'discovery_paused_inactive', 20000), 'a 403 discovery_paused_inactive is remembered as a block');
+      await sleep(3000);
+      const left = Date.parse(readState().hub_block.until) - Date.now();
+      ok(left > 10 * 60e3 && left <= 15 * 60e3 + 5000, `blocked for the hub's Retry-After (15 minutes), not an hour (${Math.round(left / 1000)}s left)`);
+      ok(hub.on('/api/companion/discovery/ingest').length === 1, 'the node asks ingest once, then stops calling the hub');
+      ok(readState().to_ship.length === 2 && Object.keys(readState().dropped || {}).length === 0, 'the finds are kept');
+      const said = (run.stdout + run.stderr).split('\n').filter((l) => l.includes('discovery_paused_inactive'));
+      ok(said.length === 1 && /sign in/i.test(said[0]) && /15 minutes/.test(said[0]) && !/--reconfigure/.test(run.stdout + run.stderr), `and the log says why, how long and what to do, once (${said.length} line(s))`);
+      const st = (await dashCall(url, { path: '/api/status' })).json;
+      ok(st.hub_blocked && st.hub_blocked.reason === 'discovery_paused_inactive', 'the local dashboard says why');
+    } else ok(false, 'the node starts');
+    await run.stop();
+    await hub.close();
+  }
+  {
+    // An EXPIRED block is not permission to work: the owner may still be away. This node ALREADY HOLDS criteria
+    // (the hub answered the first call), its ingest is then refused as paused, and the block lapses while a job is
+    // due and a criteria refresh is not. The hub still says paused, so the node probes with a criteria call and
+    // starts no scanner job and ships nothing. The same scenario runs against the PREVIOUS rule (the hold ending
+    // with the block, built in memory from the current source) and must start the job, or it proves nothing.
+    const expiredBlockScenario = async () => {
+      resetSandbox();
+      seedState({ to_ship: [find(1)], jobs: { tracked: { runs: 1, errors: 0, last_run_at: new Date().toISOString() } } });
+      const refused = () => ({ status: 403, headers: { 'retry-after': '900' }, json: { error: 'discovery_paused_inactive', message: 'paused' } });
+      const hub = await startHub({
+        '/api/companion/discovery/criteria': (_entry, n) => (n === 1 ? { status: 200, json: criteriaJson({ skills: [] }) } : refused()),
+        '/api/companion/discovery/heartbeat': () => ({ status: 200, json: { ok: true } }),
+        '/api/companion/discovery/ingest': refused,
+      });
+      writeSandboxConfig({ mode: 'companion', hubUrl: hub.url, token: TOKEN });
+      const cfgPath = join(sandbox, 'config', 'discovery-node.yml');
+      const text = readFileSync(cfgPath, 'utf-8');
+      const enabled = text.replace('tracked: { enabled: false, every_minutes: 60,', 'tracked: { enabled: true, every_minutes: 10,');
+      if (enabled === text) throw new Error('the sandbox config has no tracked job to enable');
+      writeFileSync(cfgPath, enabled);
+      const run = startDriver();
+      const out = { started: false, blocked: false, refused: 0, shipped: 0, kept: false, reblocked: false, ready: false };
+      out.ready = Boolean(await run.url());
+      if (out.ready) {
+        out.blocked = Boolean(await until(() => readState()?.hub_block?.reason === 'discovery_paused_inactive', 20000));
+        const before = hub.on('/api/companion/discovery/ingest').length;
+        // 20 minutes on: the 15-minute block has lapsed, the job (every 10) is due, a criteria refresh (every 30) is not.
+        run.child.stdin.write('skew 20\n');
+        await sleep(4500);
+        const text2 = run.stdout + run.stderr;
+        out.started = /tracked: started/.test(text2);
+        out.refused = hub.on('/api/companion/discovery/criteria').length;
+        out.shipped = hub.on('/api/companion/discovery/ingest').length - before;
+        out.kept = (readState()?.to_ship || []).length === 1;
+        out.reblocked = Date.parse(readState()?.hub_block?.until || 0) > Date.now() + 10 * 60e3;
+      }
+      await run.stop();
+      await hub.close();
+      return out;
+    };
+    const fixed = await expiredBlockScenario();
+    ok(fixed.ready && fixed.blocked, 'the hub refusing ingest as paused blocks a node that already holds criteria');
+    ok(fixed.refused >= 2, `after the block lapses the node probes the hub with a criteria call (${fixed.refused} calls)`);
+    ok(!fixed.started, 'no scanner job starts while the hub still says the account is paused');
+    ok(fixed.shipped === 0 && fixed.kept, 'nothing is shipped and the find is kept');
+    ok(fixed.reblocked, 'and the node is blocked again for the new 15 minutes');
+
+    // The previous rule: the hold ended with the block. Built from the current source in memory, never from git.
+    const nodeSrcPath = join(sandbox, 'autopilot', 'discovery-node.mjs');
+    const current = readFileSync(join(ROOT, 'autopilot', 'discovery-node.mjs'), 'utf-8');
+    const heldNow = 'const inactivityHeld = () => state.hub_block?.reason === HUB_PAUSED_INACTIVE;';
+    const heldOld = 'const inactivityHeld = () => hubBlockedUntil() > 0 && state.hub_block?.reason === HUB_PAUSED_INACTIVE;';
+    ok(current.includes(heldNow), 'the daemon source still has the hold rule this test mutates');
+    if (current.includes(heldNow)) {
+      writeFileSync(nodeSrcPath, current.replace(heldNow, heldOld));
+      let old;
+      try { old = await expiredBlockScenario(); } finally { stageScript(sandbox, 'autopilot/discovery-node.mjs'); }
+      ok(old.ready && old.blocked && old.started, 'the same scenario FAILS on the previous rule: the expired block lets the due job start');
+    }
+  }
+  {
+    // ...and once the hub answers the probe, the hold ends and work resumes.
+    resetSandbox();
+    seedState({ to_ship: [find(1)], hub_block: { reason: 'discovery_paused_inactive', until: new Date(Date.now() - 1000).toISOString() } });
+    const hub = await startHub(okHubRoutes((entry) => {
+      const finds = entry.body?.finds || [];
+      return { status: 202, json: { ok: true, accepted: finds.length, duplicates: 0, rejected: 0, accepted_urls: finds.map((f) => f.url), duplicate_urls: [] } };
+    }));
+    writeSandboxConfig({ mode: 'companion', hubUrl: hub.url, token: TOKEN });
+    const run = startDriver();
+    if (await run.url()) {
+      ok(await until(() => !readState()?.hub_block && hub.on('/api/companion/discovery/ingest').length >= 1, 20000), 'a criteria answer from the hub clears the hold and the node ships again');
+    } else ok(false, 'the node starts');
+    await run.stop();
+    await hub.close();
+  }
+  {
+    // The block ends by itself: a stored one that has expired lets the next ship through.
+    resetSandbox();
+    seedState({ to_ship: [find(1)], hub_block: { reason: 'discovery_paused_inactive', until: new Date(Date.now() - 1000).toISOString() } });
+    const hub = await startHub(okHubRoutes((entry) => {
+      const finds = entry.body?.finds || [];
+      return { status: 202, json: { ok: true, accepted: finds.length, duplicates: 0, rejected: 0, accepted_urls: finds.map((f) => f.url), duplicate_urls: [] } };
+    }));
+    writeSandboxConfig({ mode: 'companion', hubUrl: hub.url, token: TOKEN });
+    const run = startDriver();
+    if (await run.url()) {
+      ok(await until(() => (readState()?.to_ship || [1]).length === 0, 20000), 'once the block has expired the node ships again by itself');
     } else ok(false, 'the node starts');
     await run.stop();
     await hub.close();
