@@ -147,7 +147,10 @@ function requestTimeoutMs(path, method) {
   return 30000;
 }
 
-async function api(path, { method = 'GET', body = null, retried = false } = {}) {
+// `auto: true` marks a request the worker makes on its own, on a page load, with
+// no click behind it (maybeAutoMatch's plan lookups). The server's activity
+// record skips those, so browsing alone never makes a day a visit day.
+async function api(path, { method = 'GET', body = null, retried = false, auto = false } = {}) {
   let { baseUrl, token } = await getConfig();
   if (!baseUrl || !token) {
     // Storage is empty in a profile that has only just loaded this directory;
@@ -167,6 +170,7 @@ async function api(path, { method = 'GET', body = null, retried = false } = {}) 
         headers: {
           authorization: `Bearer ${token}`,
           ...(body ? { 'content-type': 'application/json' } : {}),
+          ...(auto ? { 'x-companion-auto': '1' } : {}),
         },
         body: body ? JSON.stringify(body) : undefined,
         signal: controller.signal,
@@ -175,7 +179,7 @@ async function api(path, { method = 'GET', body = null, retried = false } = {}) 
       // after a rotation), is the file's cue to take over: one retry, then the
       // 401 is reported like any other failure.
       if (res.status === 401 && !retried && (await importBundledConfig({ rejected: true })).imported) {
-        return api(path, { method, body, retried: true });
+        return api(path, { method, body, retried: true, auto });
       }
       // Both binary downloads (resume, and item #3's cover-letter PDF) share
       // this shape: base64-encode over the message channel, decode in the
@@ -474,7 +478,7 @@ async function maybeAutoMatch(tabId, url) {
         try { stillLinked = registrable(new URL(url).hostname) === registrable(link.host); } catch { stillLinked = false; }
       }
       if (stillLinked) {
-        const plan = await api(`/api/companion/plan?url=${encodeURIComponent(url)}&item=${encodeURIComponent(link.item)}`);
+        const plan = await api(`/api/companion/plan?url=${encodeURIComponent(url)}&item=${encodeURIComponent(link.item)}`, { auto: true });
         if (plan && plan.ok && plan.mode === 'item') {
           // The candidate can unlink (or link something else) while that
           // request is out, and the answer is then about a link that no
@@ -511,7 +515,7 @@ async function maybeAutoMatch(tabId, url) {
     if (!autoOpen) return;
     if (await autoRanUrl(tabId) === url) return;
     if (!autoRunAll && !hostMatches(url)) return;
-    const plan = await api(`/api/companion/plan?url=${encodeURIComponent(url)}`);
+    const plan = await api(`/api/companion/plan?url=${encodeURIComponent(url)}`, { auto: true });
     // Unconfigured or server down — stay silent AND stay unrecorded, so a
     // later navigation retries instead of writing the URL off permanently.
     if (!plan || !plan.ok) return;
