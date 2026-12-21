@@ -329,3 +329,313 @@ export function createFetchPacer({
     }
   };
 }
+
+// ─────────────────────────────────────────────────────────────────────────
+// The fetch GATE: one process-wide, per-bucket coordinator that a caller
+// opts into by name (autopilot/lib/jd.mjs's getJson and the guest board
+// listing walk). Everything above is untouched and keeps serving the admin
+// pre-pass; the gate is the thing that makes a 429 seen by ONE caller a fact
+// every other caller in the process respects.
+//
+// Why it exists. A guest scan treats a 429 as a deferral that returns at once
+// (a typed RateLimitedError is never a strike), so the worker immediately
+// takes the NEXT offer — which hits the same host and is deferred in turn, and
+// a whole backlog is burned in seconds with nobody waiting. The gate gives the
+// bucket ONE shared cooldown that the first 429 opens and every later caller
+// waits out (bounded), plus a slot limit and optional spacing.
+//
+// Unconfigured is exactly what the code did before: `getFetchGate()` is null
+// until a process configures one (the server, once, at boot), and a disabled
+// gate's `run()` is `fn()`. Nothing here persists anything.
+//
+// The gate never converts a 429 into anything but a RateLimitedError, so a
+// deferral stays a deferral and never a strike.
+// ─────────────────────────────────────────────────────────────────────────
+
+let activeGate = null;
+
+/** Install (or, with null, remove) the process-wide gate. */
+export function setFetchGate(gate) { activeGate = gate || null; }
+
+/** The process-wide gate, or null when none is configured (every caller is then a pass-through). */
+export function getFetchGate() { return activeGate; }
+
+/** Remove the process-wide gate (tests). */
+export function _resetFetchGate() { activeGate = null; }
+
+/** The bucket every Greenhouse host (boards API, board pages, EU) shares. */
+export const GATE_GREENHOUSE_KEY = 'greenhouse.io';
+const GATE_GREENHOUSE_HOST_RE = /^(boards-api|boards|job-boards)(\.eu)?\.greenhouse\.io$/;
+const GATE_MAX_BUCKETS = 200;
+const GATE_COOLDOWN_MIN_MS = 5_000;
+const GATE_COOLDOWN_MAX_MS = 300_000;
+const GATE_ENTRY_WINDOW_MS = 10_000;
+
+/**
+ * The gate bucket for a URL: the host actually dialled. Every Greenhouse host
+ * folds into one bucket; every other host goes through `pacingKeyFor` (so
+ * Workday tenants share their shard); an unparseable URL shares one inert
+ * bucket rather than minting one per string.
+ *
+ * @param {string} url
+ * @returns {string}
+ */
+export function gateKeyFor(url) {
+  let host;
+  try { host = new URL(url).host.toLowerCase(); } catch { return '_invalid'; }
+  if (GATE_GREENHOUSE_HOST_RE.test(host)) return GATE_GREENHOUSE_KEY;
+  return pacingKeyFor(url);
+}
+
+/**
+ * The slot limit and start spacing for a gate bucket. Greenhouse's numbers are
+ * the gate's own settings; any other bucket keeps `pacingPolicyFor`'s. Cooldown
+ * lengths are the gate settings' for every bucket.
+ *
+ * @param {string} key
+ * @param {{greenhouse_limit: number, greenhouse_min_interval_ms: number}} settings
+ * @returns {{limit: number, minIntervalMs: number}}
+ */
+export function gatePolicyFor(key, settings) {
+  if (key === GATE_GREENHOUSE_KEY) {
+    return { limit: settings.greenhouse_limit, minIntervalMs: settings.greenhouse_min_interval_ms };
+  }
+  const base = pacingPolicyFor(key);
+  return { limit: base.limit, minIntervalMs: base.minIntervalMs };
+}
+
+// What /health and the per-turn log may say about a bucket: a name from a fixed
+// list, never an arbitrary host.
+const gateSafeBucket = (key) => (key === GATE_GREENHOUSE_KEY || /^wd[\w-]*\.myworkdayjobs\.com$/.test(key) ? key : 'other');
+
+const gateHostOf = (url) => { try { return new URL(url).host; } catch { return ''; } };
+
+/**
+ * Build a fetch gate.
+ *
+ * `run(url, fn, {interactive, spaced})` runs `fn` (the WHOLE request routine:
+ * controller, timer, fetch, status check, body read — it throws a
+ * RateLimitedError for a 429 exactly as the caller's code does today) under the
+ * bucket's rules:
+ *
+ *   BACKGROUND (the default): a FIFO slot (`limit` at once per bucket); up to
+ *   two attempts (the first plus one in-gate retry); before each attempt the
+ *   bucket's cooldown is waited out — but only up to `max_wait_s` for one call
+ *   and `episode_wait_s` in total across an outage (reset by the first
+ *   success). Past either bound the call is REFUSED at once with a cooldown
+ *   RateLimitedError (`fromCooldown: true`, no request made), which the caller
+ *   handles as the deferral it already is. A persisting block therefore
+ *   degrades to today's behaviour instead of a stalled queue, and the first
+ *   call to arrive after each cooldown lapses is the probe. `spaced: false`
+ *   skips the start spacing (listings: obey the slot limit and cooldown only).
+ *   The request itself runs under a hard `deadline_s` backstop; a deadline is a
+ *   plain error, not a deferral, and opens no cooldown.
+ *
+ *   INTERACTIVE (a candidate is waiting): no slot, no queue, no spacing, no
+ *   retry. A cooldown with at most `interactive_wait_s` left is slept out, a
+ *   longer one is ignored and the request goes now (it is the probe). A 429
+ *   opens a cooldown only when none is open and never lengthens one.
+ *
+ * A non-rate-limit error propagates untouched: no retry, no cooldown.
+ *
+ * `settings` is the full table of the host that configures the gate; without it (or
+ * with `enabled: false`) `run` is `fn()`.
+ *
+ * @param {object} [opts]
+ * @param {() => number} [opts.now]
+ * @param {(ms: number) => Promise<void>} [opts.sleep]
+ * @param {(fn: () => void, ms: number) => (() => void)} [opts.setTimer] - schedules fn, returns a cancel.
+ * @param {((name: string, payload: object) => void)|null} [opts.log]
+ * @param {object} [opts.settings]
+ */
+export function createFetchGate({
+  now = Date.now,
+  sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  setTimer = (fn, ms) => { const t = setTimeout(fn, ms); t.unref?.(); return () => clearTimeout(t); },
+  log = null,
+  settings = null,
+} = {}) {
+  let cfg = settings ? { ...settings } : { enabled: false };
+  const buckets = new Map(); // key -> bucket state
+  let entries = []; // greenhouse gate-entry timestamps inside the last 10 s
+  const zero = () => ({
+    requests: 0,
+    upstream_429s: 0,
+    cooldowns_opened: 0,
+    cooldown_waits: 0,
+    wait_ms_total: 0,
+    refused_from_cooldown: 0,
+    interactive_calls: 0,
+    deadline_hits: 0,
+    peak_entries_10s: 0,
+    last_cooldown: null, // { bucket (the real key), at, ms }
+  });
+  let counters = zero();
+
+  const bucketFor = (key) => {
+    let b = buckets.get(key);
+    if (b) return b;
+    if (buckets.size >= GATE_MAX_BUCKETS) {
+      const t = now();
+      for (const [k, v] of buckets) {
+        if (v.active === 0 && v.waiters.length === 0 && v.coolUntil <= t && v.nextAt <= t) buckets.delete(k);
+      }
+    }
+    b = { key, active: 0, waiters: [], nextAt: 0, coolUntil: 0, strikes: 0, episodeWaitMs: 0 };
+    buckets.set(key, b);
+    return b;
+  };
+
+  const ms = (seconds) => Number(seconds) * 1000;
+
+  // Hand a slot to the next waiter, never release-and-retake (see createFetchPacer).
+  const releaseSlot = (b) => {
+    const next = b.waiters.shift();
+    if (next) next(); else b.active--;
+  };
+
+  const cooldownError = (url, b, remaining) => {
+    const err = new RateLimitedError({ url, status: 429, host: gateHostOf(url), retryAfterMs: remaining });
+    err.message = `HTTP 429 from ${url} (fetch gate cooldown, retry after ${Math.ceil(remaining / 1000)}s)`;
+    err.fromCooldown = true;
+    return err;
+  };
+
+  // Open (or, with `onlyIfLapsed`, leave alone) the bucket's shared cooldown for a 429 a host answered.
+  const noteUpstream429 = (b, err, { onlyIfLapsed = false } = {}) => {
+    counters.upstream_429s++;
+    const t = now();
+    const wasLapsed = b.coolUntil <= t;
+    if (onlyIfLapsed && !wasLapsed) return;
+    if (wasLapsed) b.strikes++;
+    const escalated = Math.min(ms(cfg.cooldown_max_s), ms(cfg.cooldown_s) * 2 ** (b.strikes - 1));
+    const wanted = Number.isFinite(err?.retryAfterMs) ? err.retryAfterMs : escalated;
+    const cooldown = Math.min(GATE_COOLDOWN_MAX_MS, Math.max(GATE_COOLDOWN_MIN_MS, wanted));
+    b.coolUntil = Math.max(b.coolUntil, t + cooldown);
+    if (wasLapsed) {
+      counters.cooldowns_opened++;
+      counters.last_cooldown = { bucket: b.key, at: t, ms: cooldown };
+      if (log) log('fetch_gate_cooldown', { bucket: b.key, retry_in_ms: cooldown, strikes: b.strikes });
+    }
+  };
+
+  // Wait out the bucket's cooldown within the per-call and per-episode bounds, or refuse.
+  const waitOutCooldown = async (b, url) => {
+    for (;;) {
+      const remaining = Math.max(0, b.coolUntil - now());
+      if (remaining <= 0) return;
+      if (remaining > ms(cfg.max_wait_s) || b.episodeWaitMs + remaining > ms(cfg.episode_wait_s)) {
+        counters.refused_from_cooldown++;
+        throw cooldownError(url, b, remaining);
+      }
+      // Counted BEFORE the sleep: two calls waking the same cooldown together must each see
+      // the other's share of the budget, or both would pass a check only one of them fits.
+      b.episodeWaitMs += remaining;
+      counters.cooldown_waits++;
+      counters.wait_ms_total += remaining;
+      await sleep(remaining);
+    }
+  };
+
+  // fn under the hard deadline, measured from when it starts.
+  const withDeadline = (fn) => new Promise((resolve, reject) => {
+    let done = false;
+    const cancel = setTimer(() => {
+      if (done) return;
+      done = true;
+      counters.deadline_hits++;
+      reject(new Error('fetch gate deadline'));
+    }, ms(cfg.deadline_s));
+    Promise.resolve().then(fn).then(
+      (value) => { if (!done) { done = true; cancel(); resolve(value); } },
+      (err) => { if (!done) { done = true; cancel(); reject(err); } },
+    );
+  });
+
+  const noteEntry = (key) => {
+    if (key !== GATE_GREENHOUSE_KEY) return;
+    const t = now();
+    entries = entries.filter((at) => at > t - GATE_ENTRY_WINDOW_MS);
+    entries.push(t);
+    if (entries.length > counters.peak_entries_10s) counters.peak_entries_10s = entries.length;
+  };
+
+  const runInteractive = async (b, fn) => {
+    counters.interactive_calls++;
+    const remaining = Math.max(0, b.coolUntil - now());
+    if (remaining > 0 && remaining <= ms(cfg.interactive_wait_s)) {
+      counters.cooldown_waits++;
+      counters.wait_ms_total += remaining;
+      await sleep(remaining);
+    }
+    counters.requests++;
+    try {
+      return await withDeadline(fn);
+    } catch (err) {
+      if (!err?.fromCooldown && isRateLimited(err)) noteUpstream429(b, err, { onlyIfLapsed: true });
+      throw err;
+    }
+  };
+
+  const runBackground = async (b, url, fn, spaced) => {
+    if (b.active >= gatePolicyFor(b.key, cfg).limit) {
+      await new Promise((resolve) => b.waiters.push(resolve));
+    } else {
+      b.active++;
+    }
+    try {
+      for (let attempt = 0; ; attempt++) {
+        for (;;) {
+          await waitOutCooldown(b, url);
+          const { minIntervalMs } = gatePolicyFor(b.key, cfg);
+          if (spaced && minIntervalMs > 0) {
+            const startAt = Math.max(now(), b.nextAt);
+            b.nextAt = startAt + minIntervalMs;
+            if (startAt > now()) await sleep(startAt - now());
+          }
+          if (b.coolUntil <= now()) break; // a sibling's 429 during the spacing wait sends us back to the cooldown
+        }
+        counters.requests++;
+        try {
+          const value = await withDeadline(fn);
+          if (b.coolUntil <= now()) { b.strikes = 0; b.episodeWaitMs = 0; }
+          return value;
+        } catch (err) {
+          if (err?.fromCooldown || !isRateLimited(err)) throw err;
+          noteUpstream429(b, err);
+          if (attempt >= 1) throw err;
+        }
+      }
+    } finally {
+      releaseSlot(b);
+    }
+  };
+
+  const stats = () => {
+    const lc = counters.last_cooldown;
+    return {
+      ...counters,
+      buckets: buckets.size,
+      last_cooldown: lc ? { bucket: gateSafeBucket(lc.bucket), at: new Date(lc.at).toISOString(), ms: lc.ms } : null,
+    };
+  };
+
+  return {
+    async run(url, fn, { interactive = false, spaced = true } = {}) {
+      if (!cfg.enabled) return fn();
+      const key = gateKeyFor(url);
+      noteEntry(key);
+      const b = bucketFor(key);
+      return interactive ? runInteractive(b, fn) : runBackground(b, url, fn, spaced);
+    },
+    /** Update the knobs in place; a running call finishes on the values it started with. */
+    configure(next) { cfg = { ...cfg, ...next }; },
+    /** Whether `run` currently gates anything (false: it is a direct call). */
+    isEnabled: () => Boolean(cfg.enabled),
+    /** Aggregate counters, no URL, host or account. */
+    stats,
+    /** The /health shape: counters only. */
+    healthView: () => ({ enabled: Boolean(cfg.enabled), ...stats() }),
+    reset() { buckets.clear(); entries = []; counters = zero(); },
+  };
+}

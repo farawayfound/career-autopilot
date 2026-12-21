@@ -1,6 +1,7 @@
 // Fetch full job detail (JD text, location, questions, comp) straight from
 // ATS APIs. A 404 from the API is the liveness signal: posting is gone.
 import dns from 'node:dns';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { isIP } from 'node:net';
 import { htmlToText } from './util.mjs';
 import { parseWorkdayJobUrl } from '../../providers/workday.mjs';
@@ -9,7 +10,7 @@ import { providerFetchContext, isBlockedAddress } from '../../providers/_ip-guar
 import { safeUrl } from './url-guard.mjs';
 import { authHeadersFor } from './fetch-auth.mjs';
 import { readLeadCapture, jdFromLeadCapture } from './lead-capture.mjs';
-import { rateLimitedError, isRateLimited } from './fetch-pacing.mjs';
+import { rateLimitedError, isRateLimited, getFetchGate } from './fetch-pacing.mjs';
 import { extractJobPosting, compactSalary } from '../../providers/_jsonld.mjs';
 import { genericPostingIdentity } from './posting-identity.mjs';
 
@@ -29,7 +30,24 @@ const TIMEOUT_MS = 15_000;
 // the same way S22 was.
 const WORKDAY_GONE_CODES = new Set(['S22']);
 
+// Set by fetchJobDetail for a caller that opts into the fetch gate
+// (`opts.gated`): getJson reads it to decide whether a request goes through
+// lib/fetch-pacing.mjs's gate. Everything else — the admin pipeline, the
+// discovery node, every script — never sets it, so getJson is a direct call.
+const gateScope = new AsyncLocalStorage();
+
+// The ATS JSON-API request. Through the process-wide gate when the caller
+// opted in AND a gate is configured; otherwise exactly getJsonOnce. The
+// request routine (controller, timer, fetch, body read) stays whole inside
+// getJsonOnce, so its 15 s timer starts only after any wait the gate imposed.
 async function getJson(url, extraHeaders = {}, opts = {}) {
+  const gate = getFetchGate();
+  const scope = gateScope.getStore();
+  if (!gate || !scope) return getJsonOnce(url, extraHeaders, opts);
+  return gate.run(url, () => getJsonOnce(url, extraHeaders, opts), { interactive: scope.interactive });
+}
+
+async function getJsonOnce(url, extraHeaders = {}, opts = {}) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
   try {
@@ -601,7 +619,11 @@ export function withLeadCapture(url, jd, { captureDir, capture = true } = {}) {
  * overrides the capture directory (tests); `opts.capture: false` skips it.
  */
 export async function fetchJobDetail(url, opts = {}) {
-  return withLeadCapture(url, await fetchJobDetailLive(url, opts), opts);
+  const run = async () => withLeadCapture(url, await fetchJobDetailLive(url, opts), opts);
+  // `opts.gated`: this fetch may wait on, and feed, the process-wide fetch
+  // gate's shared cooldown (lib/fetch-pacing.mjs); `opts.interactive`: a person
+  // is waiting on it, so it never queues. Only the guest paths pass them.
+  return opts.gated ? gateScope.run({ interactive: Boolean(opts.interactive) }, run) : run();
 }
 
 async function fetchJobDetailLive(url, opts = {}) {
