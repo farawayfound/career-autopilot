@@ -93,6 +93,39 @@ function deepMerge(base, over) {
   return base;
 }
 
+// The ONE table of `autopilot.*` defaults: what the cycle actually runs when a
+// box leaves the key unset. `loadConfig()` fills every key from it, and every
+// reader (the cycle, the sweep profiles, the progress email, the schedule
+// builder, the dashboard's settings GET) takes its fallback from it instead of
+// repeating a literal. The literals used to disagree: the dashboard showed 40
+// triage per cycle and a 30-day recency filter where the code ran 150 and no
+// recency filter at all, so a dashboard save that sent the whole displayed form
+// would have switched a filter on that nobody chose. The CODE's behaviour won;
+// the dashboard moved to match. `tests/autopilot-defaults-parity.test.mjs` pins
+// the table, the dashboard and the readers together.
+export const AUTOPILOT_DEFAULTS = Object.freeze({
+  min_score_to_package: 3.8,
+  // Evaluate calls per posting (autopilot.mjs evaluateSampleCount): 1 by
+  // default; more means each answer on its own seed and the median kept.
+  evaluate_samples: 1,
+  max_new_offers_per_cycle: 8,
+  offer_concurrency: 2,
+  cycle_interval_hours: 6,
+  max_triage_per_cycle: 150,
+  triage_min_score: 3,
+  // 0 = no recency filter.
+  recency_days: 0,
+});
+
+// Fills every AUTOPILOT_DEFAULTS key the config leaves unset (in place; returns
+// the config). Split out of loadConfig() so a test can apply it to a bare object
+// without a rendered config/autopilot.yml.
+export function applyAutopilotDefaults(cfg) {
+  cfg.autopilot ??= {};
+  for (const [key, value] of Object.entries(AUTOPILOT_DEFAULTS)) cfg.autopilot[key] ??= value;
+  return cfg;
+}
+
 export function loadConfig() {
   const cfg = loadYamlFile('config/autopilot.yml');
   // Optional local overrides (gitignored) — e.g. server.token, dashboard edits
@@ -114,14 +147,7 @@ export function loadConfig() {
     cfg.fleet_hub ??= {};
     cfg.fleet_hub.admin_token = process.env.FLEET_HUB_ADMIN_TOKEN;
   }
-  cfg.autopilot ??= {};
-  cfg.autopilot.min_score_to_package ??= 3.8;
-  // Evaluate calls per posting (autopilot.mjs evaluateSampleCount): 1 by
-  // default; more means each answer on its own seed and the median kept.
-  cfg.autopilot.evaluate_samples ??= 1;
-  cfg.autopilot.max_new_offers_per_cycle ??= 8;
-  cfg.autopilot.offer_concurrency ??= 2;
-  cfg.autopilot.cycle_interval_hours ??= 6;
+  applyAutopilotDefaults(cfg);
   cfg.autopilot.jd_max_chars ??= 14000;
   // Writing-quality knobs (cover letter + CV tailoring). `retry_on_issues`
   // re-asks once with the deterministic gate's violations listed
