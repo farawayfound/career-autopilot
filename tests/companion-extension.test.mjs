@@ -1748,11 +1748,159 @@ export { INPUT_FORMATS, coerceForInput, valueFitsInput, setNativeValue };
     'attachFile is guarded (a bad file/DataTransfer failure never throws out of the fill loop)');
 }
 
+// ── "Waiting for your turn": a request queued behind another scan ────────────
+// With the autopilot's click queue service on, "Process this page" made while another scan runs is queued and
+// served when the lock frees; the request status then says `queued` WITH a position. Only that combination is
+// "waiting for your turn": an older server, or the service off, never sends a position, so every other path keeps
+// today's strings, 2.5 s polling and 20 minute window. Nothing here changes what is sent or when anything fills.
+{
+  ok(/const POLL_MS = 2500;/.test(COMPANION), 'POLL_MS is still 2.5 s (requestDraft shares it)');
+  ok(/const POLL_MAX_MS = 20 \* 60 \* 1000;/.test(COMPANION), 'POLL_MAX_MS is still 20 minutes');
+  ok(extractConst(COMPANION, 'QUEUED_POLL_MS') === 'const QUEUED_POLL_MS = 10_000;', 'a waiting request is polled every 10 s');
+  ok(extractConst(COMPANION, 'QUEUED_MAX_MS') === 'const QUEUED_MAX_MS = 60 * 60 * 1000;', 'and for at most an hour');
+  ok(/^\s*\/\/ .*\n\s*const QUEUED_POLL_MS/m.test(COMPANION) && /^\s*\/\/ .*\n\s*const QUEUED_MAX_MS/m.test(COMPANION),
+    'each new constant carries its rationale on the line above (so the single-line extractor still reads it)');
+
+  const isWaiting = extractFunction(COMPANION, 'isWaitingForTurn');
+  ok(/r\.status === 'queued' && Number\.isFinite\(r\.position\)/.test(isWaiting),
+    'a request is waiting for its turn only when it is queued AND carries a finite position');
+  const watch = extractFunction(COMPANION, 'watchRequest');
+  ok(/'Waiting for the server'/.test(watch) && /'Evaluating and tailoring your resume'/.test(watch),
+    'the old wording stays for a queued request without a position and for a running one');
+  ok(/while \(host && processWatch === id && Date\.now\(\) - t0 < \(waiting \? QUEUED_MAX_MS : POLL_MAX_MS\)\s*&& Date\.now\(\) - clickAt < QUEUED_MAX_MS \+ POLL_MAX_MS\)/.test(watch),
+    'the window is the long one only while waiting, and the whole watch has a ceiling counted from the click');
+  ok(/Still processing — check the CareerAutopilot dashboard, then press ⟳ here to load the plan\./.test(watch),
+    'the end-of-window line for any other state is unchanged');
+  ok(/if \(!\(await loadPlan\(r\.queue_id\)\)\) return;/.test(watch) && /res && res\.transport === 'invalidated'/.test(watch),
+    'the finished path and the invalidated-transport stop are intact');
+  const proc = extractFunction(COMPANION, 'processThisPage');
+  ok(/setStatusLine\(res\.message \|\| 'Queued — you can close this page\.'\);/.test(proc),
+    'processThisPage still shows the server\'s own sentence after a POST (which already says when a request is queued)');
+
+  // The harness: the shipped functions, a stubbed clock and service worker.
+  const PANEL = [
+    extractConst(COMPANION, 'POLL_MS'), 'const POLL_MAX_MS = 20 * 60 * 1000;',
+    extractConst(COMPANION, 'QUEUED_POLL_MS'), extractConst(COMPANION, 'QUEUED_MAX_MS'),
+    extractFunction(COMPANION, 'isWaitingForTurn'), extractFunction(COMPANION, 'waitingForTurnLine'),
+    `async ${watch}`,
+  ].join('\n');
+  const watched = async (answer) => {
+    const t = { now: 0, sleeps: [], lines: [], sent: [], loaded: [], filled: 0, loc: { origin: 'https://jobs.example', pathname: '/role/1' } };
+    const src = `
+      let processWatch = null;
+      const host = {};
+      let plan = { mode: 'item', item: { company: 'Acme', role: 'Engineer' } };
+      const Date = { now: () => t.now };
+      const location = t.loc;
+      const sleep = async (ms) => { t.sleeps.push(ms); t.now += ms; };
+      const setStatusLine = (text, isError = false) => t.lines.push({ text, isError });
+      const send = async (m) => { t.sent.push(m.type); return answer(t, m); };
+      const loadPlan = async (q) => { t.loaded.push(q); return true; };
+      const fillEverything = async () => { t.filled += 1; };
+      ${PANEL}
+      return watchRequest;
+    `;
+    await new Function('t', 'answer', src)(t, answer)('req-1');
+    return t;
+  };
+  const MIN = 60 * 1000;
+  const reply = (request) => ({ ok: true, request });
+
+  // (a) no position: today's behaviour to the letter.
+  const plain = await watched(() => reply({ status: 'queued' }));
+  ok(plain.sleeps.every((ms) => ms === 2500), 'queued without a position polls every 2.5 s');
+  ok(plain.sleeps.length >= 480 && plain.sleeps.length <= 481 && /^Still processing/.test(plain.lines.at(-1).text),
+    'and gives up after 20 minutes with "Still processing"');
+  ok(/^Waiting for the server\./.test(plain.lines[0].text), 'its status line is the old one');
+
+  // (b) a position: slow polls, a long window, its own end line.
+  const queued = await watched((t) => reply({ status: 'queued', position: 3, ahead: t.now < 5 * MIN ? 2 : 0 }));
+  ok(queued.sleeps[0] === 2500 && queued.sleeps.slice(1).every((ms) => ms === 10_000), 'queued with a position polls every 10 s after the first beat');
+  const spent = queued.sleeps.reduce((a, b) => a + b, 0);
+  ok(spent >= 60 * MIN && spent < 61 * MIN, `and is watched for an hour (${Math.round(spent / MIN)} min)`);
+  ok(/^Still waiting for your turn — you can close this page\./.test(queued.lines.at(-1).text) && !queued.lines.at(-1).isError,
+    'the end of that window says it is still waiting, not "still processing"');
+  ok(/Waiting for your turn/.test(queued.lines[0].text) && /\(2 ahead of you\)/.test(queued.lines[0].text),
+    'the first line names the wait and how many scans are ahead');
+  ok(/\(\d+s — you can close this page;/.test(queued.lines[0].text), 'the elapsed counter reads in seconds under two minutes');
+  ok(/\(\d+ min — you can close this page;/.test(queued.lines.find((l) => /min —/.test(l.text))?.text || ''), 'and in whole minutes after');
+  ok(!/\(\d+ ahead of you\)/.test(queued.lines.at(-2).text), 'nobody ahead: the clause is left out');
+  ok(queued.lines.slice(0, -1).every((l) => /^Waiting for your turn/.test(l.text)),
+    'every line shown while it waits is the waiting line: nothing overwrites it with the old "Waiting for the server" text');
+
+  // (c) the turn comes: running resets the 20 minute clock and the 2.5 s beat.
+  let switchedAt = null;
+  const turned = await watched((t) => {
+    if (t.now < 30 * MIN) return reply({ status: 'queued', position: 1, ahead: 0 });
+    switchedAt ??= t.now;
+    return reply({ status: 'running' });
+  });
+  const afterSwitch = turned.sleeps.slice(turned.sleeps.findIndex((_, i) => turned.sleeps.slice(0, i + 1).reduce((a, b) => a + b, 0) > 30 * MIN) + 1);
+  ok(afterSwitch.length > 400 && afterSwitch.every((ms) => ms === 2500), 'once it runs the beat is 2.5 s again');
+  const total = turned.sleeps.reduce((a, b) => a + b, 0);
+  ok(total > 45 * MIN && total < 52 * MIN && /^Still processing/.test(turned.lines.at(-1).text),
+    `a running request gets its own full 20 minutes after a long wait (${Math.round(total / MIN)} min in all)`);
+  ok(turned.lines.some((l) => /^Evaluating and tailoring your resume/.test(l.text)), 'and shows the running wording');
+  const firstRunning = turned.lines.find((l) => /^Evaluating and tailoring your resume/.test(l.text));
+  ok(Number(/\((\d+)s —/.exec(firstRunning.text)?.[1]) > 30 * 60, 'the running line counts from the click, not from when it got its turn');
+
+  // ... and a finished one still loads the package and fills.
+  const finished = await watched((t) => (t.now < 12 * MIN
+    ? reply({ status: 'queued', position: 2, ahead: 1 })
+    : reply({ status: 'done', queue_id: 'q-9' })));
+  ok(finished.loaded.length === 1 && finished.loaded[0] === 'q-9' && finished.filled === 1, 'a request that finishes after waiting loads its plan and fills as before');
+
+  // (c2) the request disappears while waiting (the server answers 404): the watch ends with a plain line, not an hour of
+  // a frozen waiting sentence. Without a wait, a 404 is a blip and the old polling carries on.
+  const vanished = await watched((t) => (t.now < 10 * MIN
+    ? reply({ status: 'queued', position: 2, ahead: 1 })
+    : { ok: false, status: 404, error: 'request not found' }));
+  ok(vanished.sleeps.reduce((a, b) => a + b, 0) < 11 * MIN && /no longer waiting/.test(vanished.lines.at(-1).text),
+    'a request that vanishes while waiting ends the watch with a plain line');
+  const blip = await watched(() => ({ ok: false, status: 404, error: 'request not found' }));
+  ok(blip.sleeps.length >= 480 && /^Still processing/.test(blip.lines.at(-1).text), 'a 404 with no wait behind it is polled as before');
+
+  // (c3) a server that alternates waiting and running cannot keep the loop alive for ever.
+  const flapping = await watched((t) => (Math.floor(t.now / (15 * MIN)) % 2 === 0
+    ? reply({ status: 'queued', position: 1, ahead: 0 })
+    : reply({ status: 'running' })));
+  ok(flapping.sleeps.reduce((a, b) => a + b, 0) < 82 * MIN, 'the whole watch ends within the two windows put together');
+
+  // (c4) a long wait outlived by the page: the plan is not loaded or filled into another page.
+  const moved = await watched((t) => {
+    if (t.now < 12 * MIN) return reply({ status: 'queued', position: 2, ahead: 1 });
+    t.loc.pathname = '/somewhere/else';
+    return reply({ status: 'done', queue_id: 'q-9' });
+  });
+  ok(moved.loaded.length === 0 && moved.filled === 0 && /moved on/.test(moved.lines.at(-1).text), 'a tab that has moved on is neither linked nor filled');
+  const stayed = await watched((t) => (t.now < 12 * MIN ? reply({ status: 'queued', position: 2, ahead: 1 }) : reply({ status: 'done', queue_id: 'q-9' })));
+  ok(stayed.filled === 1, 'the same page after a wait still fills');
+  const quick = await watched((t) => { t.loc.pathname = '/other'; return reply({ status: 'done', queue_id: 'q-8' }); });
+  ok(quick.filled === 1, 'without a wait the old behaviour is untouched');
+
+  // (d) a revoked extension context stops the loop (it is checked before the status is read, so for either path).
+  const gone = await watched(() => ({ ok: false, transport: 'invalidated', error: 'Extension reloaded.' }));
+  ok(gone.sleeps.length === 1 && /Extension reloaded\./.test(gone.lines.at(-1).text) && gone.lines.at(-1).isError,
+    'an invalidated transport ends the watch at once');
+
+  // Words.
+  const line = new Function(`${extractFunction(COMPANION, 'waitingForTurnLine')}\nreturn waitingForTurnLine;`)();
+  const sentences = [line({ ahead: 0 }, 45_000), line({ ahead: 3 }, 7 * MIN), queued.lines.at(-1).text];
+  for (const text of sentences) {
+    ok(!/\b(free|paid|new|weekly|lapsed|idle|tier|minutes?|hours?)\b/i.test(text) && !/Career-Ops|Career Autopilot|CareerOps/.test(text),
+      `the waiting copy names no tier, plan or promised time: ${text.slice(0, 60)}…`);
+  }
+  ok(sentences.every((t) => /close this page/.test(t)), 'every waiting sentence says the page can be closed (nothing else pins it)');
+  ok(/Waiting for your turn/.test(sentences[0]), 'and the first is "Waiting for your turn"');
+}
+
 // ── manifest: minor bump for the click-only fill ───────────────────────────
 // The version is how the candidate can tell, on chrome://extensions, that a
 // reload actually picked up a fix. 0.5.0: no page load fills or uploads any
-// more (2026-10-29) — a contract change, so a minor step, not a patch.
+// more (2026-10-29) — a contract change, so a minor step, not a patch. 0.5.1:
+// the panel says "Waiting for your turn" for a request queued behind another
+// scan (2026-12-21) — a visible change, so the version moves again.
 {
-  ok(MANIFEST.version === '0.5.0', 'manifest version bumped to 0.5.0 for the click-only fill');
+  ok(MANIFEST.version === '0.5.1', 'manifest version bumped to 0.5.1 for the waiting-for-your-turn status');
   ok(/Nothing fills or uploads on page load/.test(MANIFEST.description), 'and the store description says so');
 }

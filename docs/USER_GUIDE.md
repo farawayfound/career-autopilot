@@ -464,10 +464,17 @@ Track it on your dashboard's **Career** page under **Sent for evaluation**:
 
 | Chip | Meaning |
 |---|---|
-| 🟠 queued | waiting for the current cycle to finish |
+| 🟠 queued | waiting for the current cycle to finish; when another scan is running and yours starts when it finishes, the panel says **Waiting for your turn** (and how many are ahead of you) |
 | 🔵 running | being evaluated right now |
 | 🟢 done | evaluated — the note says the score and whether it was packaged |
 | 🔴 failed | the note says why (posting closed, board the fetcher can't read) |
+
+While you wait, the panel checks less often and tells you it is **Waiting for
+your turn**. It makes no promise about how long that takes: your request starts
+when the scan running now finishes. You can close the page. A finished package
+appears in **Ready for review**; if the panel stops watching first, press **⟳**
+afterwards to load the plan. This wording appears only once your CareerAutopilot
+server queues requests this way; until then the panel says what it always has.
 
 When it lands, the application shows up in **Ready for review** like anything
 the scanner found, and you apply from there — reopen the posting and the panel

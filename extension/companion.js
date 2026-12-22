@@ -2548,7 +2548,25 @@
   // submits.
   const POLL_MS = 2500;
   const POLL_MAX_MS = 20 * 60 * 1000; // local models: evaluate + tailor + PDF + letter
+  // A request waiting for its turn (queued behind another scan, and the server says its place) is polled more slowly:
+  // each poll makes the server read the whole of the account's state, and the wait can be long.
+  const QUEUED_POLL_MS = 10_000;
+  // This caps how long the panel keeps watching, not how long the request waits: nothing is cancelled when it runs out.
+  const QUEUED_MAX_MS = 60 * 60 * 1000;
   let processWatch = null; // request id currently being polled
+
+  // Queued WITH a place in line. A server without the queue service never sends a position, so for it nothing
+  // below is ever true and every message and delay stays what it was.
+  function isWaitingForTurn(r) {
+    return Boolean(r) && r.status === 'queued' && Number.isFinite(r.position);
+  }
+
+  function waitingForTurnLine(r, elapsedMs) {
+    const secs = Math.round(elapsedMs / 1000);
+    const elapsed = secs < 120 ? `${secs}s` : `${Math.floor(secs / 60)} min`;
+    const ahead = Number.isFinite(r.ahead) && r.ahead > 0 ? ` (${r.ahead} ahead of you)` : '';
+    return `Waiting for your turn — another scan is running and yours starts when it finishes${ahead}. (${elapsed} — you can close this page; the result lands in the dashboard)`;
+  }
 
   async function processThisPage() {
     const btn = root.getElementById('co-process');
@@ -2592,10 +2610,17 @@
 
   async function watchRequest(id) {
     processWatch = id;
-    const t0 = Date.now();
+    const clickAt = Date.now(); // the wait is shown from here
+    let t0 = clickAt; // the running phase's own clock: restarted when a waiting request gets its turn
+    let waiting = false;
+    let everWaited = false; // only a long wait can outlive the page it started on
+    const startedAt = `${location.origin}${location.pathname}`;
     let dots = 0;
-    while (host && processWatch === id && Date.now() - t0 < POLL_MAX_MS) {
-      await sleep(POLL_MS);
+    // Each phase has its own window, and the whole watch has a ceiling counted from the click: a request that
+    // alternates between waiting and running must not keep this loop alive for ever.
+    while (host && processWatch === id && Date.now() - t0 < (waiting ? QUEUED_MAX_MS : POLL_MAX_MS)
+      && Date.now() - clickAt < QUEUED_MAX_MS + POLL_MAX_MS) {
+      await sleep(waiting ? QUEUED_POLL_MS : POLL_MS);
       if (!host || processWatch !== id) return;
       const res = await send({ type: 'companion:getRequest', id });
       if (res && res.transport === 'invalidated') {
@@ -2603,11 +2628,26 @@
         setStatusLine(`${res.error} The evaluation carries on without it — the result lands in the dashboard.`, true);
         return;
       }
+      if (waiting && res && res.status === 404) {
+        // The server no longer knows this request (dismissed, dropped, its state cleared): do not keep a
+        // "waiting" line on screen for an hour for something that is not in line any more.
+        processWatch = null;
+        setStatusLine('This request is no longer waiting — check the CareerAutopilot dashboard, then press ⟳ here to load the plan.');
+        return;
+      }
       if (!res || !res.ok || !res.request) continue; // server blip — keep polling
       const r = res.request;
+      const nowWaiting = isWaitingForTurn(r);
+      if (waiting && !nowWaiting) t0 = Date.now();
+      waiting = nowWaiting;
+      if (nowWaiting) everWaited = true;
+      if (nowWaiting) {
+        setStatusLine(waitingForTurnLine(r, Date.now() - clickAt));
+        continue;
+      }
       if (r.status === 'queued' || r.status === 'running') {
         dots = (dots + 1) % 4;
-        const secs = Math.round((Date.now() - t0) / 1000);
+        const secs = Math.round((Date.now() - clickAt) / 1000);
         setStatusLine(`${r.status === 'running' ? 'Evaluating and tailoring your resume' : 'Waiting for the server'}${'.'.repeat(dots + 1)} (${secs}s — you can close this page; the result lands in the dashboard)`);
         continue;
       }
@@ -2620,6 +2660,11 @@
         setStatusLine(`Done: ${r.note || 'evaluated'} — no package to fill from (score below the packaging floor). See the dashboard.`);
         return;
       }
+      if (everWaited && `${location.origin}${location.pathname}` !== startedAt) {
+        // It waited a long time and this tab has since gone elsewhere: never fill another page with this plan.
+        setStatusLine('Your package is ready — this tab has moved on from the posting. Open the posting and press ⟳ here to load it.');
+        return;
+      }
       if (!(await loadPlan(r.queue_id))) return;
       if (plan && plan.mode === 'item') {
         setStatusLine(`Ready: ${plan.item.company} — ${plan.item.role}. Attaching resume and filling…`);
@@ -2629,7 +2674,11 @@
     }
     if (processWatch === id) {
       processWatch = null;
-      if (host) setStatusLine('Still processing — check the CareerAutopilot dashboard, then press ⟳ here to load the plan.');
+      if (host) {
+        setStatusLine(waiting
+          ? 'Still waiting for your turn — you can close this page. The result lands in the dashboard; press ⟳ here afterwards to load the plan.'
+          : 'Still processing — check the CareerAutopilot dashboard, then press ⟳ here to load the plan.');
+      }
     }
   }
 
