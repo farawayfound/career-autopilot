@@ -274,7 +274,7 @@ const baseRow = () => ({ url: 'https://example.com/careers/1', company: '', titl
   eq(planNextJob(jobsConfig, state3, now), null, 'nothing overdue and nothing never-run -> null');
 
   eq(planNextJob({}, {}, now), null, 'an empty jobs config -> null');
-  eq(SCANNER_JOB_ORDER, ['tracked', 'aggregators', 'sources', 'boards', 'resolve', 'local_employers', 'seeds', 'ats_full'], 'SCANNER_JOB_ORDER is the documented fixed priority order: quick sources first, ats_full last');
+  eq(SCANNER_JOB_ORDER, ['tracked', 'aggregators', 'open_jobs', 'sources', 'boards', 'resolve', 'local_employers', 'seeds', 'ats_full'], 'SCANNER_JOB_ORDER is the documented fixed priority order: quick sources first, ats_full last');
   eq(SCANNER_JOB_ORDER[SCANNER_JOB_ORDER.length - 1], 'ats_full', 'the multi-hour sweep never starts before the quick sources on a fresh node');
   // `sources` fills the frontier, `resolve` drains it. On a fresh node the
   // never-run jobs start in exactly this array order, so reversing these two

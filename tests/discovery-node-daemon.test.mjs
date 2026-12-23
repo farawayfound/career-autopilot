@@ -108,7 +108,7 @@ const criteriaJson = (extra = {}) => ({
 });
 
 // ── Running the driver ────────────────────────────────────────────────────
-const DISABLED_JOBS = ['tracked', 'aggregators', 'sources', 'boards', 'resolve', 'local_employers', 'seeds', 'ats_full']
+const DISABLED_JOBS = ['tracked', 'aggregators', 'open_jobs', 'sources', 'boards', 'resolve', 'local_employers', 'seeds', 'ats_full']
   .map((j) => `  ${j}: { enabled: false, every_minutes: 60, max_minutes: 5 }`).join('\n');
 
 function writeSandboxConfig({ mode, hubUrl, token, extraJobs = '', health = 'enabled: false', nodeName = 'e2e-node', dashboardCfg = '', criteriaRefresh = 30, validateCfg = 'enabled: false, every_minutes: 10' }) {
@@ -171,7 +171,8 @@ function dashCall(dashUrl, { method = 'GET', path, body } = {}) {
   return new Promise((resolve, reject) => {
     const headers = { 'X-Node-Key': key, Host: u.host };
     if (body !== undefined) headers['Content-Type'] = 'application/json';
-    const req = request({ host: u.hostname, port: u.port, method, path, headers }, (res) => {
+    // A new connection each time: a kept one the node closed while this process was blocked in a spawnSync answers ECONNRESET.
+    const req = request({ agent: false, host: u.hostname, port: u.port, method, path, headers }, (res) => {
       const chunks = [];
       res.on('data', (c) => chunks.push(c));
       res.on('end', () => {
@@ -500,6 +501,8 @@ if (sandboxReady) {
     const run = startDriver();
     if (await run.url()) {
       ok(await until(() => readState()?.hub_block?.reason === 'use_node_mode', 20000), 'a 403 use_node_mode on criteria is remembered as a block');
+      // The block and the job's record are two saves, one right after the other: wait for the second.
+      await until(() => readState()?.jobs?.criteria, 5000);
       const rec = readState()?.jobs?.criteria;
       ok(rec && rec.last_ok === false && /use_node_mode/.test(rec.last_error || ''), `and the criteria job records the failure with its reason (${JSON.stringify(rec)})`);
     } else ok(false, 'the node starts');

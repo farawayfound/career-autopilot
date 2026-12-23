@@ -262,7 +262,7 @@ const PAGE_SCRIPT = String.raw`
 
   var SRC = { config: 'config file', hub: 'admin dashboard', local: 'set here' };
   var KEYNAME = { enabled: 'on/off', every_minutes: 'interval', start_at: 'start time', max_minutes: 'time limit', ats: 'sources' };
-  var LABEL = { tracked: 'Companies you track', boards: 'Job boards', aggregators: 'Remote job feeds', sources: 'New companies', resolve: 'Careers pages',
+  var LABEL = { tracked: 'Companies you track', boards: 'Job boards', aggregators: 'Remote job feeds', open_jobs: 'Open jobs for guests', sources: 'New companies', resolve: 'Careers pages',
     local_employers: 'Local employers', seeds: 'Startup lists', ats_full: 'Full ATS sweep', validate: 'Checking results' };
   function renderJobs(s) {
     var body = clear($('jobs'));

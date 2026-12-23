@@ -1186,7 +1186,12 @@ export function cvSkillsFromMarkdown(cvText) {
 // the frontier `sources` fills. Reversed, the node's first `resolve` pass would
 // find an empty ledger, record a run, and not come back round for its own
 // every_minutes.
-export const SCANNER_JOB_ORDER = ['tracked', 'aggregators', 'sources', 'boards', 'resolve', 'local_employers', 'seeds', 'ats_full'];
+export const SCANNER_JOB_ORDER = ['tracked', 'aggregators', 'open_jobs', 'sources', 'boards', 'resolve', 'local_employers', 'seeds', 'ats_full'];
+
+// Jobs that work for the owner's own hub only: what they look for arrives in its
+// criteria (`guests`), which a hosted account's never carry, and their script is
+// not in the public package. A hosted node leaves them out and says nothing.
+export const OWNER_HUB_JOBS = Object.freeze(['open_jobs']);
 
 /**
  * The "start at HH:MM, then every N" spec of a job, or null for a plain
@@ -1301,6 +1306,7 @@ export function jobNextRunAt(jobCfg, rec = {}, now = Date.now()) {
 // that runs under --once but is never scheduled, or vice versa.
 export const SCANNER_SCRIPTS = {
   tracked: 'scripts/scan/scan.mjs',
+  open_jobs: 'scripts/scan/scan-open-jobs.mjs',
   ats_full: 'scripts/scan/scan-ats-full.mjs',
   seeds: 'scripts/scan/scan-ats-full.mjs',
   boards: 'scripts/scan/scan.mjs',
@@ -1330,11 +1336,11 @@ const atsList = (value) => String(value || ATS_FULL_DEFAULT).split(',').map((s) 
  * spawn comment for why cwd must be the repo root (scan.mjs/scan-ats-full.mjs
  * resolve their DATA_ROOT and default portals path relative to it).
  *
- * @param {'tracked'|'ats_full'|'seeds'|'boards'|'local_employers'} jobName
+ * @param {'tracked'|'open_jobs'|'ats_full'|'seeds'|'boards'|'local_employers'} jobName
  * @param {object} cfg - `cfg.jobs[jobName]` from the node's config.
  * @param {{env?: NodeJS.ProcessEnv, boardsPortals?: string,
- *   localEmployersInput?: string, resolveInput?: string,
- *   atsCheckpointExists?: boolean}} [paths] - test seam.
+ *   localEmployersInput?: string, resolveInput?: string, openJobsOut?: string,
+ *   openJobsNewerThan?: string|null, atsCheckpointExists?: boolean}} [paths] - test seam.
  * @returns {{file: string, args: string[], env: object}|null}
  */
 export function buildScannerCommand(jobName, cfg = {}, paths = {}) {
@@ -1348,7 +1354,12 @@ export function buildScannerCommand(jobName, cfg = {}, paths = {}) {
   delete env.CAREER_OPS_PORTALS;
   const args = [];
 
-  if (jobName === 'ats_full') {
+  if (jobName === 'open_jobs') {
+    // What to look for goes in on stdin ('-'), so the guests' keywords are never
+    // written to a file on this box.
+    args.push('--criteria', '-', '--out', paths.openJobsOut || 'data/discovery-node/open-jobs.json');
+    if (paths.openJobsNewerThan) args.push('--if-newer-than', paths.openJobsNewerThan);
+  } else if (jobName === 'ats_full') {
     args.push('--since', String(cfg.since_days ?? 3));
     args.push('--ats', String(cfg.ats || ATS_FULL_DEFAULT));
     // Opt-in: six of the stapply ATS sources emit no posting date at all, so

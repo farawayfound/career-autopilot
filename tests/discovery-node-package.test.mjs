@@ -23,7 +23,7 @@ import { join } from 'node:path';
 import * as yaml from 'js-yaml';
 import { loadProviders } from '../providers/_registry.mjs';
 import { START_USAGE } from '../autopilot/discovery-node-start.mjs';
-import { SCANNER_JOB_ORDER } from '../autopilot/lib/discovery-node.mjs';
+import { OWNER_HUB_JOBS, SCANNER_JOB_ORDER } from '../autopilot/lib/discovery-node.mjs';
 
 console.log('\ndiscovery node package — what a stranger downloads');
 
@@ -79,7 +79,7 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   const cfg = yaml.load(read('config/discovery-node.user.example.yml'));
   const unknown = (cfg.boards || []).filter((b) => !loaded.has(b.provider)).map((b) => b.provider);
   ok(unknown.length === 0, unknown.length === 0 ? `all ${cfg.boards.length} boards in the template name a provider that ships` : `the template names providers that do not ship: ${unknown.join(', ')}`);
-  for (const job of [...SCANNER_JOB_ORDER, 'validate']) ok(cfg.jobs?.[job] && typeof cfg.jobs[job] === 'object', `the template has a block for the ${job} job`);
+  for (const job of [...SCANNER_JOB_ORDER.filter((j) => !OWNER_HUB_JOBS.includes(j)), 'validate']) ok(cfg.jobs?.[job] && typeof cfg.jobs[job] === 'object', `the template has a block for the ${job} job`);
   ok(cfg.hub?.mode === 'companion' && !cfg.hub.token, 'the template is hosted mode and holds no token');
 }
 

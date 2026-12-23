@@ -13,7 +13,7 @@
 //
 // Usage:
 //   node autopilot/discovery-node.mjs --daemon
-//   node autopilot/discovery-node.mjs --once <job>   (tracked|ats_full|seeds|boards|
+//   node autopilot/discovery-node.mjs --once <job>   (tracked|open_jobs|ats_full|seeds|boards|
 //                                                      local_employers|aggregators|
 //                                                      criteria|validate|ship|heartbeat)
 //   node autopilot/discovery-node.mjs --status [--json]
@@ -33,6 +33,7 @@ import { existsSync, readFileSync, writeFileSync, appendFileSync, mkdirSync, sta
 import { dirname, join } from 'path';
 import { createServer } from 'http';
 import { spawn } from 'child_process';
+import { createHash } from 'crypto';
 import * as yaml from 'js-yaml';
 import { p, ROOT, readJsonSafe, writeJson, gitSha, loadCv } from './lib/util.mjs';
 import { withPipelineLock } from '../lib/pipeline-lock.mjs';
@@ -54,7 +55,7 @@ import { parseScanOutput, summarizeScan } from './lib/discovery.mjs';
 import { validateFlags, flagValue, hasFlag } from '../lib/cli-flags.mjs';
 import { isMainModule } from '../lib/is-main-module.mjs';
 import {
-  loadNodeConfig, MissingNodeConfigError, parsePipelineRows, scoreFind, decideFind, SCANNER_JOB_ORDER,
+  loadNodeConfig, MissingNodeConfigError, parsePipelineRows, scoreFind, decideFind, SCANNER_JOB_ORDER, OWNER_HUB_JOBS,
   planNextJob, buildScannerCommand, renderPortalsYml,
   renderBoardsPortalsYml, renderProfileYml, foldIngestResponse, markPipelineRow,
   buildHeartbeatStatus, pruneState, hubFetch, archetypeRoleNames,
@@ -84,6 +85,7 @@ const paths = {
   frontier: p('data', 'discovery-node', 'frontier.json'),
   discoveredCache: p('data', 'discovery-node', 'discovered.json'),
   resolveInput: p('data', 'discovery-node', 'resolve-input.yml'),
+  openJobsFound: p('data', 'discovery-node', 'open-jobs.json'),
   atsCheckpoint: p('data', 'cache', 'ats-full-checkpoint.json'),
   logsDir: p('data', 'discovery-node', 'logs'),
   // One node per checkout: held by the process that runs the scheduler (runDaemon).
@@ -193,6 +195,7 @@ const NODE_ROUTES = {
   seen: '/api/discovery/node/seen',
   ingest: '/api/discovery/node/ingest',
   heartbeat: '/api/discovery/node/heartbeat',
+  guest_offers: '/api/discovery/node/guest-offers', // the owner's hub only: no hosted counterpart
 };
 const COMPANION_ROUTES = {
   criteria: '/api/companion/discovery/criteria',
@@ -249,6 +252,7 @@ function initControl(cfg) {
   companionMode = hubMode(cfg) === 'companion';
   cfg.jobs ??= {};
   baseJobs = structuredClone(cfg.jobs);
+  if (companionMode) for (const name of OWNER_HUB_JOBS) delete baseJobs[name];
   const stored = sanitizeControl(readJsonSafe(paths.localControl, null)).value;
   delete stored.paused; // a pause never outlives the process that was paused
   localControl = stored;
@@ -358,7 +362,7 @@ function sanitizeSource(raw) {
 // to kill a running child on shutdown, and a handle a caller never sees
 // cannot be killed by that caller.
 let liveChild = null;
-function runChild(jobName, { file, args, env }, { maxMinutes = 60 } = {}) {
+function runChild(jobName, { file, args, env }, { maxMinutes = 60, input = null } = {}) {
   return new Promise((resolve) => {
     // paths.logsDir is already absolute, so join(), never p(): p() roots its
     // arguments under ROOT again, and `ROOT/C:\…\logs\tracked.log` is not a
@@ -373,6 +377,10 @@ function runChild(jobName, { file, args, env }, { maxMinutes = 60 } = {}) {
       mkdirSync(paths.logsDir, { recursive: true });
       child = spawn(process.execPath, [p(file), ...args], { cwd: ROOT, env });
       liveChild = child;
+      if (input !== null) {
+        child.stdin.on('error', () => {}); // a child that ended before reading it reports through its exit code
+        child.stdin.end(input);
+      }
     } catch (spawnErr) {
       resolve({ ok: false, ms: 0, error: String(spawnErr.message || spawnErr), stdout: '', stderr: '' });
       return;
@@ -431,6 +439,7 @@ async function runScannerJob(jobName, cfg, dryRun) {
   });
   if (!built) { logWarn(`${jobName}: no scanner command (not a child-process job)`); return; }
   if (dryRun) { logInfo(`${jobName}: dry-run, not spawning`); return; }
+  if (jobName === 'open_jobs') { await runOpenJobs(cfg); return; }
   if (jobName === 'resolve') {
     // The resolver is a pure CLI over a company list — same --in contract as
     // discover-ats.mjs. The frontier decides WHICH candidates it sees, so a
@@ -514,6 +523,62 @@ async function runScannerJob(jobName, cfg, dryRun) {
     ? summarizeScan(parseScanOutput(result.stdout, result.stderr))
     : `exit ${result.code ?? 'n/a'}`;
   recordJobResult(jobName, result, summary);
+}
+
+// ── Open jobs (for the guests of the owner's own hub) ────────────────────
+//
+// The hub's criteria may carry `guests`: the title keywords of the guests who can
+// run, in one list with no guest attached. This reads the public daily snapshot of
+// open jobs for them (autopilot/lib/open-jobs.mjs) and sends what matches to the
+// hub's guest route. None of it touches this node's own pipeline.md or the owner's.
+// Each guest's own filters run on the hub: this node never learns who wants what.
+//
+// Hourly, but it reads the postings only when the snapshot or the list changed
+// since the last time the hub took them; otherwise it reads the list of files.
+async function runOpenJobs(cfg) {
+  const wanted = companionMode ? null : liveCriteria?.guests; // never for a hosted hub, even if one sent it
+  if (!wanted) { recordJobResult('open_jobs', { ok: true, ms: 0 }, 'the hub asked for nothing'); return; }
+  const jobCfg = cfg.jobs?.open_jobs || {};
+  const started = Date.now();
+  const failed = (error) => recordJobResult('open_jobs', { ok: false, ms: Date.now() - started, error });
+  const key = createHash('sha256').update(JSON.stringify(wanted)).digest('hex').slice(0, 16);
+  const last = state.open_jobs || {};
+  const built = buildScannerCommand('open_jobs', jobCfg, {
+    openJobsOut: paths.openJobsFound, openJobsNewerThan: last.key === key ? last.snapshot : null,
+  });
+  let read = null;
+  let offers = null;
+  try {
+    const child = await runChild('open_jobs', built, { maxMinutes: jobCfg.max_minutes || 30, input: JSON.stringify(wanted) });
+    try { read = JSON.parse(child.stdout.trim().split('\n').pop()); } catch { /* the exit code says it */ }
+    if (!child.ok || !read?.ok) { failed(read?.error || child.error || `exit code ${child.code}`); return; }
+    if (read.unchanged) { recordJobResult('open_jobs', { ok: true, ms: Date.now() - started }, `nothing newer than the snapshot of ${read.snapshot}`); return; }
+    offers = readJsonSafe(paths.openJobsFound, null)?.offers;
+  } finally {
+    try { unlinkSync(paths.openJobsFound); } catch { /* nothing was written */ }
+  }
+  if (!Array.isArray(offers)) { failed('the reader left no list of postings'); return; }
+  const res = await sendGuestOffers(cfg, { node: cfg.node?.name, snapshot: read.snapshot, offers });
+  if (!res.ok) {
+    failed(`the hub did not take ${offers.length} postings: ${res.networkError ? 'unreachable' : `HTTP ${res.status} ${res.json?.error || ''}`.trim()}`);
+    return;
+  }
+  state.open_jobs = { key, snapshot: read.snapshot, at: new Date().toISOString(), sent: offers.length, kept: res.json?.kept ?? null };
+  recordJobResult('open_jobs', { ok: true, ms: Date.now() - started },
+    `${offers.length} postings sent, hub kept ${res.json?.kept ?? '?'} (pool ${res.json?.pool ?? '?'}); ${read.rows} checked, ${read.megabytes} MB${read.failed?.length ? `; not read: ${read.failed.join(', ')}` : ''}`);
+}
+
+/** The hub, then its fallback addresses. A 4xx is an answer, so the next address is not asked. */
+async function sendGuestOffers(cfg, body) {
+  let res = { ok: false, status: null, networkError: true };
+  for (const url of [cfg.hub?.url, ...(Array.isArray(cfg.hub?.fallback_urls) ? cfg.hub.fallback_urls : [])].filter(Boolean)) {
+    try {
+      // eslint-disable-next-line no-await-in-loop
+      res = await callHub({ url, token: cfg.hub?.token }, 'guest_offers', { method: 'POST', body, timeoutMs: 120_000 });
+      if (res.ok || res.blocked || (res.status >= 400 && res.status < 500)) break;
+    } catch { res = { ok: false, status: null, networkError: true }; }
+  }
+  return res;
 }
 
 // ── Aggregators (in-process — never a child) ─────────────────────────────
@@ -1381,7 +1446,8 @@ async function startLocalDashboard(cfg, { port, onStopRequested } = {}) {
  */
 function unconfiguredJobs(cfg) {
   const configured = cfg?.jobs || {};
-  return SCANNER_JOB_ORDER.filter((name) => !Object.prototype.hasOwnProperty.call(configured, name));
+  return SCANNER_JOB_ORDER.filter((name) => !Object.prototype.hasOwnProperty.call(configured, name)
+    && !(companionMode && OWNER_HUB_JOBS.includes(name)));
 }
 
 /**
@@ -1606,7 +1672,7 @@ const USAGE = `Usage:
   node autopilot/discovery-node.mjs --dry-run --once <job>    # preview: no pipeline writes, no ship
   node autopilot/discovery-node.mjs --help`;
 
-const ONCE_JOBS = ['tracked', 'ats_full', 'seeds', 'boards', 'local_employers', 'aggregators', 'sources', 'resolve', 'criteria', 'validate', 'ship', 'heartbeat'];
+const ONCE_JOBS = ['tracked', 'open_jobs', 'ats_full', 'seeds', 'boards', 'local_employers', 'aggregators', 'sources', 'resolve', 'criteria', 'validate', 'ship', 'heartbeat'];
 
 async function main() {
   const args = process.argv.slice(2);
@@ -1688,7 +1754,11 @@ async function main() {
     else await runScannerJob(job, cfg, dryRun);
     const rec = state.jobs?.[job];
     console.log(rec ? `${job}: ${rec.last_ok ? 'ok' : 'FAILED'} — ${rec.last_summary || ''}` : `${job}: done`);
-    process.exit(rec && rec.last_ok === false ? 1 : 0);
+    // Not process.exit() at once, for the reason given at --daemon's shutdown below: on Windows a job that
+    // had worked could still end with an abort's exit code.
+    process.exitCode = rec && rec.last_ok === false ? 1 : 0;
+    setTimeout(() => process.exit(), 3000).unref();
+    return;
   }
 
   if (hasFlag(args, '--daemon')) {

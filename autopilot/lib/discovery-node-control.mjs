@@ -17,11 +17,11 @@ import { normalizeHHMM } from '../../lib/slot-schedule.mjs';
 // against SCANNER_JOB_ORDER plus 'validate' (the one non-scanner job with a
 // config block), so a new job cannot be scheduled yet uncontrollable.
 export const NODE_JOB_NAMES = Object.freeze([
-  'tracked', 'aggregators', 'sources', 'boards', 'resolve', 'local_employers', 'seeds', 'ats_full', 'validate',
+  'tracked', 'aggregators', 'open_jobs', 'sources', 'boards', 'resolve', 'local_employers', 'seeds', 'ats_full', 'validate',
 ]);
 
 // Child-process jobs: the only ones a max_minutes kill timer applies to.
-export const CHILD_JOB_NAMES = Object.freeze(['tracked', 'boards', 'resolve', 'local_employers', 'seeds', 'ats_full']);
+export const CHILD_JOB_NAMES = Object.freeze(['tracked', 'open_jobs', 'boards', 'resolve', 'local_employers', 'seeds', 'ats_full']);
 
 // Jobs the scanner slot schedules (planNextJob) — the only ones a start time
 // applies to.
