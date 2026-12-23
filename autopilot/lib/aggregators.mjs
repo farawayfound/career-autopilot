@@ -128,11 +128,19 @@ export function loadSeenUrls({ files } = {}) {
 // production callers pass nothing and get the real, shared files.
 export function appendFinds(finds, source, { pipelinePath = p('data', 'pipeline.md'), historyPath = p('data', 'scan-history.tsv') } = {}) {
   if (!finds.length) return;
+  // A feed's title or company is somebody else's text. A line break or a tab in it would start a new row
+  // or shift the columns of the history (a forged row), and a "|" would split the pipeline row, so each
+  // field is flattened to one cell before it is written. The address loses any whitespace outright.
+  const cell = (v) => String(v ?? '').replace(/[\r\n\t]+/g, ' ').replace(/\s{2,}/g, ' ').trim();
+  const bar = (v) => cell(v).replace(/\|/g, '/');
+  const link = (v) => String(v ?? '').replace(/\s+/g, '');
+  finds = finds.map((o) => ({ ...o, url: link(o.url), company: cell(o.company), title: cell(o.title) }));
+  source = cell(source);
   const path = pipelinePath;
   let text = existsSync(path) ? readFileSync(path, 'utf-8') : '# Pipeline\n\n## Pendientes\n\n## Procesadas\n';
   const idx = text.indexOf('## Pendientes');
   const insertAt = idx === -1 ? text.length : (text.indexOf('\n## ', idx + 13) === -1 ? text.length : text.indexOf('\n## ', idx + 13));
-  const block = '\n' + finds.map((o) => `- [ ] ${o.url} | ${o.company} | ${o.title}`).join('\n') + '\n';
+  const block = '\n' + finds.map((o) => `- [ ] ${o.url} | ${bar(o.company)} | ${bar(o.title)}`).join('\n') + '\n';
   text = text.slice(0, insertAt) + block + text.slice(insertAt);
   writeFileSync(path, text, 'utf-8');
   const histPath = historyPath;
