@@ -45,7 +45,19 @@
  *   node scripts/scan/scan-ats-full.mjs --verbose            # log per-board fetch failures
  *   node scripts/scan/scan-ats-full.mjs --md-out <dir>       # also write a dated markdown digest to <dir>
  *   node scripts/scan/scan-ats-full.mjs --resume             # continue an interrupted sweep from its checkpoint
+ *   node scripts/scan/scan-ats-full.mjs --pace greenhouse=0.5  # at most 0.5 requests a second to that source
+ *   node scripts/scan/scan-ats-full.mjs --max-minutes 120    # stop starting boards after 120 minutes
  *   node scripts/scan/scan-ats-full.mjs --help               # print this usage block and exit
+ *
+ * PACING (opt-in). `--pace source=rps[,source=rps]` spaces the start of every
+ * request to a source (detail and office requests too). A rate-limit answer
+ * (429, or Greenhouse's 406) pauses that source for 60 s, doubling to 10 min,
+ * and puts the board back at the end of the queue (twice at most). After six
+ * pauses with no success between them the source is given up as "blocked".
+ * A pace for `greenhouse` also covers `greenhouse_extra` (same host; likewise
+ * lever and ashby). Sources are still walked one after another: to walk a slow
+ * paced source beside the others, start one process per source.
+ * A run with --pace or --max-minutes writes no checkpoint.
  */
 
 import { readFileSync, writeFileSync, existsSync, mkdirSync, statSync, unlinkSync } from 'fs';
@@ -78,6 +90,7 @@ import { SEED_SOURCES, toPortalEntry } from '../../seeds/vc-portfolios.mjs';
 import { normalizeCompany } from '../../lib/tracker-utils.mjs';
 import { validateFlags } from '../../lib/cli-flags.mjs';
 import { isMainModule } from '../../lib/is-main-module.mjs';
+import { isRateLimitStatus } from '../../autopilot/lib/fetch-pacing.mjs';
 
 // ── Config ──────────────────────────────────────────────────────────
 
@@ -456,12 +469,12 @@ export const DEFAULT_ATS = ['greenhouse', 'lever', 'ashby', 'workday', 'icims'];
 const KNOWN_FLAGS = [
   '--since', '--limit', '--ats', '--seeds', '--dry-run', '--liveness',
   '--verbose', '--md-out', '--json', '--include-undated', '--include-blacklisted',
-  '--shuffle', '--resume', '--help', '-h',
+  '--shuffle', '--resume', '--pace', '--max-minutes', '--help', '-h',
 ];
 
 // Flags that consume the next argv token as a value (space-separated form —
 // the `--flag=value` form is self-contained and never needs this).
-const VALUE_FLAGS = ['--since', '--limit', '--ats', '--seeds', '--md-out'];
+const VALUE_FLAGS = ['--since', '--limit', '--ats', '--seeds', '--md-out', '--pace', '--max-minutes'];
 
 const USAGE = `Usage:
   node scripts/scan/scan-ats-full.mjs                      # scan all ATS directories, last 3 days
@@ -475,6 +488,8 @@ const USAGE = `Usage:
   node scripts/scan/scan-ats-full.mjs --verbose            # log per-board fetch failures
   node scripts/scan/scan-ats-full.mjs --md-out <dir>       # also write a dated markdown digest to <dir>
   node scripts/scan/scan-ats-full.mjs --resume             # continue an interrupted sweep from its checkpoint
+  node scripts/scan/scan-ats-full.mjs --pace greenhouse=0.5  # at most 0.5 requests a second to that source
+  node scripts/scan/scan-ats-full.mjs --max-minutes 120    # stop starting boards after 120 minutes
   node scripts/scan/scan-ats-full.mjs --help               # print this usage block and exit
 
 Default --ats: ${DEFAULT_ATS.join(',')}
@@ -535,10 +550,27 @@ function parseArgs(argv) {
     console.error(`Error: unknown ATS source(s): ${unknown.join(', ')}. Valid: ${Object.keys(SOURCES).join(', ')}`);
     process.exit(1);
   }
+  const paceArg = parsePaceSpec(valueOf('--pace') ?? (args.some(a => a === '--pace' || a.startsWith('--pace=')) ? '' : null));
+  if (paceArg.error) {
+    console.error(`Error: ${paceArg.error}`);
+    process.exit(1);
+  }
+  const maxArg = valueOf('--max-minutes');
+  const maxMinutes = maxArg === null ? null : Number(maxArg);
+  if (args.some(a => a === '--max-minutes' || a.startsWith('--max-minutes=')) && !(maxMinutes > 0 && Number.isFinite(maxMinutes))) {
+    console.error('Error: --max-minutes needs a number of minutes above 0');
+    process.exit(1);
+  }
+  if (args.includes('--resume') && (paceArg.pace.size || maxMinutes)) {
+    console.error('Error: --resume cannot be used with --pace or --max-minutes (those runs write no checkpoint)');
+    process.exit(1);
+  }
   return {
     sinceDays,
     limit,
     ats,
+    pace: paceArg.pace,
+    maxMinutes,
     seeds,
     dryRun: args.includes('--dry-run'),
     liveness: args.includes('--liveness'),
@@ -792,12 +824,135 @@ export async function runSeedScan(seedId, opts, ctx, seenUrls, label) {
 // one company, not freeze a worker slot for the rest of a 12k-company sweep.
 const COMPANY_TIMEOUT_MS = 5 * 60_000;
 
-export function withTimeout(promise, ms, label) {
+// `waited` (paced runs only) answers how long this work has sat in the pacer:
+// that time is not the board's, so it extends the deadline instead of failing it.
+export function withTimeout(promise, ms, label, waited = null) {
   let timer;
+  let credited = 0;
   const timeout = new Promise((_, reject) => {
-    timer = setTimeout(() => reject(new Error(`${label}: timed out after ${Math.round(ms / 1000)}s`)), ms);
+    const arm = (delay) => {
+      timer = setTimeout(() => {
+        const extra = waited ? waited() - credited : 0;
+        if (extra > 0) { credited += extra; arm(extra); return; }
+        reject(new Error(`${label}: timed out after ${Math.round(ms / 1000)}s`));
+      }, delay);
+    };
+    arm(ms);
   });
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+// ── Pacing (--pace) ─────────────────────────────────────────────────
+
+export const PACE_PAUSE_MS = 60_000;
+export const PACE_PAUSE_MAX_MS = 10 * 60_000;
+export const PACE_MAX_PAUSES = 6;
+export const PACE_MAX_REQUEUES = 2;
+
+/** `source=rps[,source=rps]` → `{pace: Map}` or `{error}`. null/undefined = no pacing. */
+export function parsePaceSpec(spec) {
+  const pace = new Map();
+  if (spec === null || spec === undefined) return { pace };
+  for (const part of String(spec).split(',')) {
+    const [name, value, ...rest] = part.split('=').map(s => s.trim());
+    const rps = Number(value);
+    if (rest.length || !Object.hasOwn(SOURCES, String(name).toLowerCase()) || !(rps > 0 && Number.isFinite(rps))) {
+      return { pace: new Map(), error: `--pace needs source=requests_per_second[,source=...] with a known source, got "${String(spec).slice(0, 80)}"` };
+    }
+    pace.set(name.toLowerCase(), rps);
+  }
+  return { pace };
+}
+
+const stoppedError = () => Object.assign(new Error('scan stopped'), { code: 'SCAN_STOPPED' });
+
+/**
+ * One paced source. `wrap(ctx, board)` returns a ctx whose requests are spaced
+ * by 1/rps and held through a pause. `expired` (the time limit) only ends a wait
+ * that is a pause.
+ */
+export function createPacer({ rps, now = Date.now, sleep = (ms) => new Promise(r => setTimeout(r, ms)), expired = () => false }) {
+  const gap = 1000 / rps;
+  let nextAt = 0;
+  let pauseUntil = 0;
+  let pauses = 0;
+  const pacer = {
+    blocked: false,
+    rateLimited: 0,
+    // Wait out an open pause before a board is started (and its watchdog armed).
+    async waitOpen() {
+      for (let t = now(); t < pauseUntil && !pacer.blocked && !expired(); t = now()) {
+        await sleep(Math.min(pauseUntil - t, 1000));
+      }
+    },
+    wrap(ctx, board) {
+      const paced = (fn) => (typeof fn !== 'function' ? fn : async (url, opts) => {
+        for (;;) {
+          if (pacer.blocked) throw stoppedError();
+          const t = now();
+          if (t < pauseUntil && expired()) throw stoppedError();
+          const at = Math.max(pauseUntil, nextAt);
+          if (at <= t) { nextAt = t + gap; break; }
+          const step = Math.min(at - t, 1000);
+          await sleep(step);
+          board.waitedMs += step;
+        }
+        try {
+          const res = await fn(url, opts);
+          pauses = 0;
+          return res;
+        } catch (err) {
+          if (isRateLimitStatus(String(url), err?.status)) {
+            pacer.rateLimited++;
+            board.limited = true;
+            // Answers to requests sent before an open pause are the same pause.
+            if (now() >= pauseUntil) {
+              if (pauses >= PACE_MAX_PAUSES) pacer.blocked = true;
+              else pauseUntil = now() + Math.min(PACE_PAUSE_MS * 2 ** pauses++, PACE_PAUSE_MAX_MS);
+            }
+          }
+          throw err;
+        }
+      });
+      return { ...ctx, fetchJson: paced(ctx.fetchJson), fetchText: paced(ctx.fetchText), fetchResponse: paced(ctx.fetchResponse) };
+    },
+  };
+  return pacer;
+}
+
+/**
+ * Walk one source's boards. Unpaced and with no `shouldStop` this is
+ * parallelEach. A paced board that was rate limited goes back to the end of the
+ * queue, at most PACE_MAX_REQUEUES times. Returns how many boards reached a
+ * result (read, or failed for good).
+ */
+export async function walkBoards(entries, concurrency, run, { pacer = null, shouldStop = null, onError = () => {}, onItemDone = null } = {}) {
+  const queue = pacer ? entries.slice() : entries;
+  const requeued = new Map();
+  let boards = 0;
+  const stop = () => Boolean(shouldStop?.()) || Boolean(pacer?.blocked);
+  await parallelEach(queue, concurrency, async (entry) => {
+    const board = { limited: false, waitedMs: 0 };
+    if (pacer) {
+      await pacer.waitOpen();
+      if (stop()) return;
+    }
+    try {
+      await run(entry, board);
+      boards++;
+    } catch (err) {
+      if (err?.code === 'SCAN_STOPPED') return;
+      const times = requeued.get(entry) ?? 0;
+      if (pacer && board.limited && times < PACE_MAX_REQUEUES && !pacer.blocked) {
+        requeued.set(entry, times + 1);
+        queue.push(entry);
+        return;
+      }
+      boards++;
+      onError(entry, err);
+    }
+  }, onItemDone, stop);
+  return boards;
 }
 
 export async function parallelEach(items, limit, fn, onItemDone = null, shouldStop = null) {
@@ -863,6 +1018,20 @@ async function filterLive(offers) {
 async function main() {
   const opts = parseArgs(process.argv);
   let checkpoint = null;
+  // A paced or time-boxed walk has no stable resume point, so it neither
+  // writes a checkpoint nor removes one another run left.
+  const useCheckpoint = !opts.dryRun && !opts.pace.size && !opts.maxMinutes;
+  const deadline = opts.maxMinutes ? Date.now() + opts.maxMinutes * 60_000 : Infinity;
+  const expired = () => Date.now() >= deadline;
+  const pacers = new Map();
+  const pacerFor = (name) => {
+    const base = name.replace(/_extra$/, '');
+    const key = opts.pace.has(name) ? name : base;
+    if (!opts.pace.has(key)) return null;
+    if (!pacers.has(key)) pacers.set(key, createPacer({ rps: opts.pace.get(key), expired }));
+    return pacers.get(key);
+  };
+  const bySource = {};
   if (opts.resume) {
     const cp = loadCheckpoint();
     if (!cp) {
@@ -874,7 +1043,7 @@ async function main() {
       process.exit(1);
     }
     checkpoint = cp;
-  } else if (loadCheckpoint() && !opts.dryRun) {
+  } else if (loadCheckpoint() && useCheckpoint) {
     console.error(`⚠️  Unfinished sweep checkpoint found at ${CHECKPOINT_PATH} — pass --resume to continue it; this fresh run will overwrite it.`);
   }
   // Resume reuses the ORIGINAL cutoff so the date window stays consistent
@@ -980,7 +1149,7 @@ async function main() {
   // Per-job filter chain, shared by the parallel sweep, the truncation retry
   // pass (workday), and date enrichment (icims). Closure over the filters and
   // counters so both passes update the same run totals.
-  const processJobs = async (jobs, sourceName, provider) => {
+  const processJobs = async (jobs, sourceName, provider, boardCtx = ctx) => {
     for (const job of jobs) {
       if (!job.url || !job.title) continue;
       // Confirmed-stale postings are always dropped. Undated postings are
@@ -1002,7 +1171,7 @@ async function main() {
       // Enrich first, then let the undated policy decide.
       if (dateClass === 'undated' && provider.enrichDate
           && titleFilter(job.title) && locationFilter(job.location, job.url, job.title)) {
-        try { await provider.enrichDate(job, ctx); } catch { /* stays undated */ }
+        try { await provider.enrichDate(job, boardCtx); } catch { /* stays undated */ }
         dateClass = classifyPostingDate(job, cutoff);
       }
       if (dateClass === 'stale') continue;
@@ -1067,6 +1236,10 @@ async function main() {
     }
     const entries = entriesAll.slice(startAt);
     totalCompaniesScanned += entries.length;
+    const pacer = pacerFor(name);
+    const stats = bySource[name] = { boards: 0, unreachable: 0, rateLimited: 0, blocked: false, matches: 0 };
+    const matchesBefore = newOffers.length;
+    const limitedBefore = pacer?.rateLimited ?? 0;
     log(`\n⚙  ${name} — ${entriesAll.length} companies${status !== 'ok' ? ` (dataset: ${status})` : ''}${startAt ? ` — resuming at ${startAt}` : ''}`);
 
     let errors = 0;
@@ -1082,13 +1255,13 @@ async function main() {
     let lastDone = 0;
     let lastResumeAt = 0;
     const truncated = [];
-    await parallelEach(entries, source.concurrency ?? CONCURRENCY, async (entry) => {
-      try {
+    const boards = await walkBoards(entries, source.concurrency ?? CONCURRENCY, async (entry, board) => {
+        const boardCtx = pacer ? pacer.wrap(ctx, board) : ctx;
         // The whole per-company unit — fetch AND processJobs (which may issue
         // per-job detail-page requests via provider.enrichDate) — runs inside
         // one watchdog, so enrichment latency can't blow past COMPANY_TIMEOUT_MS.
         await withTimeout((async () => {
-          const jobs = await source.provider.fetch(entry, ctx);
+          const jobs = await source.provider.fetch(entry, boardCtx);
           consecutiveResolverFailures = 0;
           if (jobs.workdayTruncated) truncated.push(entry);
           if (jobs.icimsTruncated) {
@@ -1096,12 +1269,16 @@ async function main() {
             if (opts.verbose) console.error(`  ⚠ ${name}/${entry.name}: hit the page cap — later postings not scanned`);
           }
           if (jobs.workdayNoDateSkip) { noDateSkipCompanies++; noDateSkipJobs += jobs.length; }
-          await processJobs(jobs, name, source.provider);
-        })(), COMPANY_TIMEOUT_MS, `${name}/${entry.name}`);
-      } catch (err) {
+          await processJobs(jobs, name, source.provider, boardCtx);
+        })(), COMPANY_TIMEOUT_MS, `${name}/${entry.name}`, pacer ? () => board.waitedMs : null);
+    }, {
+      pacer,
+      shouldStop: () => resolverOutage || expired(),
+      onError: (entry, err) => {
         // Mostly defunct boards in the public dataset — expected noise, so the
         // default stays quiet; --verbose surfaces per-board failures.
         errors++;
+        if (!pacer && isRateLimitStatus(String(entry.careers_url), err?.status)) stats.rateLimited++;
         // A dead board and a dead resolver look identical one at a time; only
         // the *consecutive* run tells them apart, so any non-resolver outcome
         // resets the count (#2229).
@@ -1117,14 +1294,14 @@ async function main() {
           consecutiveResolverFailures = 0;
         }
         if (opts.verbose) console.error(`  ✗ ${name}/${entry.name}: ${err.message}`);
-      }
-    }, ({ done, resumeAt }) => {
+      },
+      onItemDone: ({ done, resumeAt }) => {
       lastDone = done;
       lastResumeAt = resumeAt;
       if (done % 200 === 0 || done === entries.length) {
         progress(`  ${done}/${entries.length} scanned, ${newOffers.length} total matches\r`);
       }
-      if (done % CHECKPOINT_EVERY === 0 && !opts.dryRun) {
+      if (done % CHECKPOINT_EVERY === 0 && useCheckpoint) {
         writeCheckpoint({
           ...checkpointBase(),
           current: { name, resumeAt: startAt + resumeAt, datasetLen: list.length, datasetHash },
@@ -1139,24 +1316,27 @@ async function main() {
           },
         });
       }
-    }, () => resolverOutage);
+    },
+    });
     // Second chance for boards the parallel sweep truncated: retry alone on a
     // quiet line. Re-processing the full board is safe — seenUrls already
     // holds every match from the partial first pass.
     // Skipped entirely under a resolver outage: retrying boards one by one is
     // more of exactly the traffic the breaker just stopped.
-    if (truncated.length && !resolverOutage) {
+    if (truncated.length && !resolverOutage && !expired() && !pacer?.blocked) {
       log(`\n  ↻ retrying ${truncated.length} truncated board(s) sequentially...`);
       for (const entry of truncated) {
         try {
+          const board = { limited: false, waitedMs: 0 };
+          const boardCtx = pacer ? pacer.wrap(ctx, board) : ctx;
           await withTimeout((async () => {
-            const jobs = await source.provider.fetch(entry, ctx);
-            await processJobs(jobs, name, source.provider);
+            const jobs = await source.provider.fetch(entry, boardCtx);
+            await processJobs(jobs, name, source.provider, boardCtx);
             if (jobs.workdayTruncated) {
               errors++; // still truncated on a quiet line — genuine board problem, move on
               if (opts.verbose) console.error(`  ✗ ${name}/${entry.name}: still truncated after sequential retry`);
             }
-          })(), COMPANY_TIMEOUT_MS, `${name}/${entry.name} (retry)`);
+          })(), COMPANY_TIMEOUT_MS, `${name}/${entry.name} (retry)`, pacer ? () => board.waitedMs : null);
         } catch (err) {
           errors++;
           if (opts.verbose) console.error(`  ✗ ${name}/${entry.name} (retry): ${err.message}`);
@@ -1164,6 +1344,17 @@ async function main() {
       }
     }
     totalErrors += errors;
+    stats.boards = boards;
+    stats.unreachable = errors;
+    stats.rateLimited += (pacer?.rateLimited ?? 0) - limitedBefore;
+    stats.blocked = Boolean(pacer?.blocked);
+    stats.matches = newOffers.length - matchesBefore;
+    if (!resolverOutage && (stats.blocked || expired()) && boards < entries.length) {
+      // Cut short: count only the boards that were reached.
+      totalCompaniesScanned -= entries.length - boards;
+      log(`\n  ${stats.blocked ? `⛔ ${name}: blocked (still rate limited after ${PACE_MAX_PAUSES} pauses)` : `⏱  ${name}: stopped before the end`} — ${boards}/${entries.length} boards, ${errors} unreachable`);
+      continue;
+    }
     if (resolverOutage) {
       // Deliberately before completedSources/checkpoint: this source did NOT
       // finish, and marking it done would make --resume skip the rest of it.
@@ -1182,7 +1373,7 @@ async function main() {
       // and --resume would replay all of them against the resolver that just
       // refused.
       let checkpointWritten = false;
-      if (!opts.dryRun) {
+      if (useCheckpoint) {
         checkpointWritten = writeCheckpoint({
           ...checkpointBase(),
           current: { name, resumeAt: startAt + lastResumeAt, datasetLen: list.length, datasetHash },
@@ -1200,7 +1391,7 @@ async function main() {
       break;
     }
     completedSources.add(name);
-    if (!opts.dryRun) {
+    if (useCheckpoint) {
       writeCheckpoint({ ...checkpointBase(), current: null, counters: snapshotCounters() });
     }
     log(`\n  done (${errors} unreachable boards skipped)`);
@@ -1208,6 +1399,7 @@ async function main() {
 
   // ── VC portfolio seed sources (--seeds flag) ───────────────────────
   for (const seedId of opts.seeds) {
+    if (expired()) break;
     const seedSource = SEED_SOURCES[seedId];
     log(`\n🌱 ${seedSource.label} (${seedId}-seed) — fetching portfolio...`);
     const result = await runSeedScan(seedId, opts, ctx, seenUrls, seedSource.label);
@@ -1302,7 +1494,7 @@ async function main() {
   // Sweep completed — the checkpoint's job is done. A run the breaker stopped
   // did NOT complete: deleting here would destroy the resume point the outage
   // branch just wrote, which is the one case --resume exists for (#2283).
-  if (!opts.dryRun && !stoppedByOutage && existsSync(CHECKPOINT_PATH)) unlinkSync(CHECKPOINT_PATH);
+  if (useCheckpoint && !stoppedByOutage && existsSync(CHECKPOINT_PATH)) unlinkSync(CHECKPOINT_PATH);
 
   // The authoritative machine-readable result: lets a caller (e.g. the web)
   // tell a *degraded* scan (capped / stale dataset / undated dropped) apart
@@ -1329,6 +1521,8 @@ async function main() {
       postingsDroppedContent: droppedContent,
       unreachableBoards: totalErrors,
       cappedBoards,
+      stoppedByTime: expired(),
+      bySource,
       dnsPacing: { delayed: pacing.delayed, waitedMs: Math.round(pacing.waitedMs) },
       saved,
       offers: offers.map(o => ({
