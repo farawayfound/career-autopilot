@@ -95,7 +95,7 @@ export function parseRetryAfter(headerValue, { now = Date.now() } = {}) {
  * requests are the same ones it served minutes earlier (`accept: application/json`,
  * the only thing the API returns), so the status cannot be about the format asked
  * for. Measured on one scan: a 429, a 60 s cooldown, then 21 postings refused with
- * 406 in seven seconds, each counted as a failure of the POSTING; the next morning
+ * 406 within two minutes (17 of them in seven seconds), each counted as a failure of the POSTING; the next morning
  * the postings that were read again all answered normally. No other host is known to do this, so no
  * other host's 406 is read this way.
  *

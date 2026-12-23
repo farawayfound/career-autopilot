@@ -108,6 +108,16 @@ export const AUTOPILOT_DEFAULTS = Object.freeze({
   // Evaluate calls per posting (autopilot.mjs evaluateSampleCount): 1 by
   // default; more means each answer on its own seed and the median kept.
   evaluate_samples: 1,
+  // Ask a guest's screening twice before a posting is dropped (autopilot.mjs secondLook).
+  triage_second_look: false,
+  // A second opinion for a single answer this close to the bar (autopilot.mjs
+  // secondOpinionBand). 0 = off.
+  second_opinion_band: 0,
+  // The report's gaps, level, CV changes and interview notes, written by a
+  // second call (autopilot.mjs writeReportSections), and how far below the bar
+  // a posting still gets them.
+  report_sections: false,
+  report_sections_margin: 0.5,
   max_new_offers_per_cycle: 8,
   offer_concurrency: 2,
   cycle_interval_hours: 6,
