@@ -10,7 +10,7 @@ import { providerFetchContext, isBlockedAddress } from '../../providers/_ip-guar
 import { safeUrl } from './url-guard.mjs';
 import { authHeadersFor } from './fetch-auth.mjs';
 import { readLeadCapture, jdFromLeadCapture } from './lead-capture.mjs';
-import { rateLimitedError, isRateLimited, getFetchGate } from './fetch-pacing.mjs';
+import { rateLimitedError, isRateLimited, isRateLimitStatus, getFetchGate } from './fetch-pacing.mjs';
 import { extractJobPosting, compactSalary } from '../../providers/_jsonld.mjs';
 import { genericPostingIdentity } from './posting-identity.mjs';
 
@@ -63,7 +63,8 @@ async function getJsonOnce(url, extraHeaders = {}, opts = {}) {
     // A 429 is a statement about our request rate, never about the posting —
     // typed separately so it rides the pacer's cluster-wide cooldown/retry
     // (autopilot.mjs) instead of the plain failed-xN strike machinery below.
-    if (res.status === 429) throw rateLimitedError(url, res);
+    // Greenhouse's 406 is the same statement in another number (isRateLimitStatus).
+    if (isRateLimitStatus(url, res.status)) throw rateLimitedError(url, res);
     // Diagnosed live on the autopilot host 2026-09-17: Workday answers 403 for a posting
     // that has been unpublished (or made invite-only), where Greenhouse/Lever
     // answer 404 for the same situation — confirmed by re-fetching the exact
@@ -442,7 +443,7 @@ async function fetchGeneric(url, { expectTitle = '', auth = [], lookup } = {}) {
     // mood away from exactly that). Throw instead so it rides the pacer's
     // cluster-wide cooldown/retry and offerFailure's deferral, never a
     // permanent triage-out.
-    if (res.status === 429) throw rateLimitedError(finalUrl, res);
+    if (isRateLimitStatus(finalUrl, res.status)) throw rateLimitedError(finalUrl, res);
     if (!res.ok) return { live: null, ats: 'generic', text: null, unsupported: true };
     const html = await res.text();
     const text = htmlToText(html);

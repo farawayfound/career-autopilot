@@ -42,7 +42,7 @@ export class RateLimitedError extends Error {
   /**
    * @param {object} opts
    * @param {string} opts.url - The URL that was fetched.
-   * @param {number} opts.status - 429, or 999 for LinkedIn's own code.
+   * @param {number} opts.status - 429, 999 for LinkedIn's own code, or 406 from Greenhouse (isRateLimitStatus).
    * @param {string} [opts.host=''] - `new URL(url).host`, or '' when url did not parse.
    * @param {number|null} [opts.retryAfterMs=null] - Parsed Retry-After, ms, or null when absent/unparseable.
    */
@@ -86,6 +86,29 @@ export function parseRetryAfter(headerValue, { now = Date.now() } = {}) {
     return Math.min(Math.max(0, parsed - now), RETRY_AFTER_MAX_MS);
   }
   return null;
+}
+
+/**
+ * Does this answer mean "you are asking too often"? A 429 always does. So does a
+ * 406 from a Greenhouse host (2026-12-23): its JSON API answers 429 first and,
+ * when requests keep coming, switches to 406 for every posting for a while. The
+ * requests are the same ones it served minutes earlier (`accept: application/json`,
+ * the only thing the API returns), so the status cannot be about the format asked
+ * for. Measured on one scan: a 429, a 60 s cooldown, then 21 postings refused with
+ * 406 in seven seconds, each counted as a failure of the POSTING; the next morning
+ * the postings that were read again all answered normally. No other host is known to do this, so no
+ * other host's 406 is read this way.
+ *
+ * @param {string} url
+ * @param {number} status
+ * @returns {boolean}
+ */
+export function isRateLimitStatus(url, status) {
+  if (status === 429) return true;
+  if (status !== 406) return false;
+  let host = '';
+  try { host = new URL(url).hostname.toLowerCase(); } catch { return false; }
+  return host === 'greenhouse.io' || host.endsWith('.greenhouse.io');
 }
 
 /**
